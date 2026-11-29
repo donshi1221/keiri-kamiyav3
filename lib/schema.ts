@@ -572,6 +572,12 @@ export const monthlyPayrollRecords = pgTable('monthly_payroll_records', {
   // 控除が足りなかった分を徴収する月はマイナスで入れるため、0以上には丸めない。
   social_insurance_adjustment: integer('social_insurance_adjustment').notNull().default(0),
   paid_at: timestamp('paid_at', { withTimezone: true, mode: 'string' }),
+  // 振込済みにしたときGoogleドライブ（給与専用フォルダ）へ保存した明細PDFの控え。
+  // 保存し直すと新しいファイルに差し替え、古い方はゴミ箱へ移す（古い金額の明細を残さないため）。
+  // drive_error は直近の保存に失敗した理由。成功したら null に戻し、失敗しても drive_file_id は前の値のまま残す。
+  drive_file_id: text('drive_file_id'),
+  drive_link: text('drive_link'),
+  drive_error: text('drive_error'),
   created_at: timestamp('created_at', { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
 }, (t) => [unique().on(t.year, t.month, t.recipient_id)])
 

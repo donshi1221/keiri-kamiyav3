@@ -4112,6 +4112,22 @@ export default function DashboardClient({
                       >
                         明細
                       </a>
+                      {p.drive_link && (
+                        <a
+                          href={p.drive_link}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex h-11 items-center text-xs text-info hover:underline md:h-5"
+                        >
+                          Drive
+                        </a>
+                      )}
+                      {/* 理由の全文は明細ページに出るので、行には頭だけ載せて並びを崩さない。 */}
+                      {p.drive_error && (
+                        <span title={p.drive_error} className="flex min-h-11 items-center text-xs text-danger md:min-h-5">
+                          Drive保存失敗: {p.drive_error.length > 30 ? `${p.drive_error.slice(0, 30)}…` : p.drive_error}
+                        </span>
+                      )}
                     </div>
                   </div>
                   <div className="shrink-0 text-right">

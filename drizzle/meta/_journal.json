@@ -295,6 +295,13 @@
       "when": 1794870620560,
       "tag": "0041_unique_senator_kelly",
       "breakpoints": true
+    },
+    {
+      "idx": 42,
+      "version": "7",
+      "when": 1795964446432,
+      "tag": "0042_lumpy_oracle",
+      "breakpoints": true
     }
   ]
 }

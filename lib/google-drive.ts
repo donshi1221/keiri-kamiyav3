@@ -4,7 +4,7 @@ import { eq } from 'drizzle-orm'
 import { db } from './db'
 import { googleDriveTokens } from './schema'
 import { encryptSecret, decryptSecret } from './crypto'
-import type { DriveUploadOutcome } from './ui-types'
+import type { DriveTrashOutcome, DriveUploadOutcome } from './ui-types'
 
 // Googleドライブへのファイル保存（OAuth＝ユーザー本人のGoogleアカウント方式）。
 // サービスアカウントは自前のストレージ容量を持てず、マイドライブへの書き込みが
@@ -271,15 +271,18 @@ function buildMultipartBody(
 // 一方、設定済みなのに未連携・連携切れのときは error を返す（画面に理由が出て、次にすべきことが分かる）。
 // mimeType の既定がPDFなのは、経費の原本（写真）まで application/pdf で上げると
 // ドライブ側が開けないファイルとして扱うため。呼び出し元が原本の種類を渡せるようにしてある。
+// parentFolderId は共有フォルダ以外へ保存したいとき（給与明細など）に渡す。渡したときは空でも
+// 共有フォルダへ回さない（個人の金額が共有フォルダへ紛れ込む道を作らないため）。
 export async function uploadFileToDrive(
   fileName: string,
   fileBase64: string,
   year: number,
   month: number,
-  mimeType = 'application/pdf'
+  mimeType = 'application/pdf',
+  parentFolderId?: string
 ): Promise<DriveUploadOutcome> {
   // 秘密情報とアップロード先はデプロイ環境ごとに変わる接続情報のため、config ではなく環境変数から直接読む。
-  const folderId = process.env.GOOGLE_DRIVE_FOLDER_ID
+  const folderId = parentFolderId ?? process.env.GOOGLE_DRIVE_FOLDER_ID
   if (!folderId || !isGoogleDriveOAuthConfigured()) return { disabled: true }
 
   try {
@@ -314,6 +317,31 @@ export async function uploadFileToDrive(
       link: json.webViewLink ?? `https://drive.google.com/file/d/${json.id}/view`,
       folderName: folder.name,
     }
+  } catch (err) {
+    return { error: `Googleドライブへの通信に失敗しました（${shorten(err instanceof Error ? err.message : String(err))}）` }
+  }
+}
+
+// ファイルをゴミ箱へ移す（完全には消さない。ゴミ箱からは30日間戻せる）。
+// 差し替えの後始末に使うため、失敗しても例外は投げず理由を返す（新しい保存の成功を取り消さない）。
+export async function trashDriveFile(fileId: string): Promise<DriveTrashOutcome> {
+  if (!isGoogleDriveOAuthConfigured()) return { error: 'Googleドライブの連携が設定されていません。' }
+
+  try {
+    const token = await getValidAccessToken()
+    if ('error' in token) return token
+
+    const result = await driveJson(
+      `${FILES_URL}/${encodeURIComponent(fileId)}?supportsAllDrives=true&fields=id`,
+      token.token,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trashed: true }),
+      }
+    )
+    if ('error' in result) return { error: `古いファイルをゴミ箱へ移せませんでした（${result.error}）` }
+    return { trashed: true }
   } catch (err) {
     return { error: `Googleドライブへの通信に失敗しました（${shorten(err instanceof Error ? err.message : String(err))}）` }
   }

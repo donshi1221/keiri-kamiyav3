@@ -766,6 +766,41 @@ export type PayrollRecordWithRecipient = MonthlyPayrollRecord & {
   payroll_recipients: Pick<PayrollRecipient, 'id' | 'name' | 'kind' | 'pay_day'> | null
 }
 
+// 給与明細の1行（支給・控除の表）。0円の行を出すかどうかは lib/payroll-slip で決めてから渡すため、
+// 画面とPDFの両方がこの並びをそのまま描けば、行の出し分けが食い違わない。
+export interface PayrollSlipLine {
+  label: string
+  // 「（非課税）」のような小さな添え書き。
+  note?: string
+  value: number
+}
+
+// 給与明細の立替経費の内訳1行。
+export interface PayrollSlipReimbursementLine {
+  id: string
+  itemDate: string | null
+  description: string
+  amount: number
+}
+
+// 給与明細に載せる中身一式（lib/payroll-slip が組み立て、明細ページと明細PDFが同じものを描く）。
+// companyName が空のときは社名の行を出さない。
+export interface PayrollSlipData {
+  title: string
+  companyName: string
+  recipientName: string
+  payDateLabel: string
+  isExecutive: boolean
+  paymentLines: PayrollSlipLine[]
+  paymentTotal: number
+  deductionLines: PayrollSlipLine[]
+  deductionTotal: number
+  reimbursements: PayrollSlipReimbursementLine[]
+  reimbursementTotal: number
+  transfer: number
+  footerNote: string
+}
+
 // 立替経費の精算明細1行。画面が扱う形とDBの列を1対1に保つため、列の型をそのまま再輸出する。
 // recurring_id（毎月の定額立替から自動生成された行の印）も、この再輸出でそのまま画面に伝わる。
 export type PayrollReimbursement = PayrollReimbursementItem
@@ -806,6 +841,9 @@ export type DriveUploadOutcome =
   | { fileId: string; link: string; folderName: string }
   | { error: string }
   | { disabled: true }
+
+// Googleドライブのファイルをゴミ箱へ移した結果。呼び出し元の保存処理を止めないよう、失敗も例外ではなく値で返す。
+export type DriveTrashOutcome = { trashed: true } | { error: string }
 
 // GET /api/google-drive/status の応答。configured は環境変数が揃っているか、
 // connected は実際に有効なアクセストークンを取れるか。行はあるが更新できない（＝連携切れ）状態を

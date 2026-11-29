@@ -2,8 +2,9 @@ import { serverError } from '@/lib/api-error'
 import { NextRequest } from 'next/server'
 import { db } from '@/lib/db'
 import { monthlyPayrollRecords } from '@/lib/schema'
-import { eq } from 'drizzle-orm'
+import { and, eq, isNull } from 'drizzle-orm'
 import { parseBody, payrollSnapshotPatchSchema } from '@/lib/validation'
+import { savePayrollSlipToDrive } from '@/lib/payroll-drive'
 
 export async function PATCH(
   req: NextRequest,
@@ -24,11 +25,28 @@ export async function PATCH(
       if (!current) return Response.json({ error: 'Not found' }, { status: 404 })
       // 既にチェック済みで再度 checked=true が来た場合は、最初のチェック日時を保持する。
       const newValue = body.checked ? (current.paid_at ?? new Date().toISOString()) : null
-      const [data] = await db.update(monthlyPayrollRecords)
+      // 明細のDrive保存は「今回はじめて振込済みになった」ときだけ行う（二重送信やチェックの付け直しで何通も作らない）。
+      // 同時に2回届いても片方だけが保存するよう、未払いのままの行だけを更新できた側を「はじめて」とみなす。
+      const becamePaid = body.checked && current.paid_at === null
+      const [updated] = await db.update(monthlyPayrollRecords)
         .set({ paid_at: newValue })
-        .where(eq(monthlyPayrollRecords.id, id))
+        .where(becamePaid
+          ? and(eq(monthlyPayrollRecords.id, id), isNull(monthlyPayrollRecords.paid_at))
+          : eq(monthlyPayrollRecords.id, id))
         .returning()
-      return Response.json(data)
+      if (!updated) {
+        // 同時に届いた別の操作が先に振込済みにした（または行が消えた）。その結果をそのまま返す。
+        const [latest] = await db.select().from(monthlyPayrollRecords).where(eq(monthlyPayrollRecords.id, id))
+        if (!latest) return Response.json({ error: 'Not found' }, { status: 404 })
+        return Response.json(latest)
+      }
+      if (!becamePaid) return Response.json(updated)
+
+      // 保存の失敗でチェック自体は失敗にしない（理由は drive_error に残り、画面から保存し直せる）。
+      const outcome = await savePayrollSlipToDrive(id)
+      if ('disabled' in outcome) return Response.json(updated)
+      const [latest] = await db.select().from(monthlyPayrollRecords).where(eq(monthlyPayrollRecords.id, id))
+      return Response.json(latest ?? updated)
     }
 
     // この月の金額修正（料率改定の月に、その月の控えだけを直す）。
