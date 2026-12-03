@@ -52,10 +52,19 @@ const BILLING_KINDS = [
 // 「初回のみ」へ切り替えたときに内訳名が空なら入れる既定値。
 const ONE_TIME_DEFAULT_LABEL = '初期費用'
 
-// 当月（YYYY-MM）。月次記録は当月ぶんしか生成されないため、初回のみの請求月は当月以降に限る。
+// 当月（YYYY-MM）。
 function currentMonthValue(): string {
   const d = nowJST()
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+}
+
+// 前月（YYYY-MM）。月次記録は自動では当月ぶんしか生成されず、前月の行だけはダッシュボードから作れる
+// （lib/prev-month-rows）ため、新しく追加する初回のみの請求月は前月以降に限る。2か月以上前を選ぶと請求の行がどこにも立たない。
+function prevMonthValue(): string {
+  const d = nowJST()
+  const y = d.getMonth() === 0 ? d.getFullYear() - 1 : d.getFullYear()
+  const m = d.getMonth() === 0 ? 12 : d.getMonth()
+  return `${y}-${String(m).padStart(2, '0')}`
 }
 
 // 「2026-09-01」→「2026年9月」。初回のみの内訳は年月だけ分かればよいので日は落とす。
@@ -2181,18 +2190,20 @@ function ClientFormDialog({ open, onClose, onSaved, onError, initial }: {
                   )}
                   <div>
                     <label className="text-xs text-muted-foreground block mb-1">{it.one_time ? '請求月' : '契約開始月'}</label>
-                    {/* 当月以降の縛りは新規追加の行（idがまだ無い）だけに掛ける。既存の内訳は請求済みで
+                    {/* 前月以降の縛りは新規追加の行（idがまだ無い）だけに掛ける。既存の内訳は請求済みで
                         請求月が過去になるのが正常で、minを掛けるとそのクライアントを保存し直せなくなるため。 */}
                     <input
                       type="month"
                       required={it.one_time}
-                      min={it.one_time && !it.id ? currentMonthValue() : undefined}
+                      min={it.one_time && !it.id ? prevMonthValue() : undefined}
                       value={it.contract_start}
                       onChange={(e) => updateItem(index, { contract_start: e.target.value })}
                       className="w-full border rounded px-2 py-1.5 text-sm"
                     />
                     {it.one_time && !it.id && (
-                      <p className="mt-1 text-xs text-muted-foreground">当月以降を選んでください。</p>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        前月以降を選んでください。前月を選んだときは、保存したあと今月のダッシュボードの「{Number(prevMonthValue().slice(5))}月に行を作る」から請求を立ててください。
+                      </p>
                     )}
                   </div>
                   {!it.one_time && (
