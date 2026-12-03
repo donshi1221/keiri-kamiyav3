@@ -1,7 +1,7 @@
 import { db } from '@/lib/db'
 import { monthlyRecords, monthlyClientRecords, monthlyGlobalTasks, monthlyCustomGlobalTasks, oneTimeTasks, moneyforwardExpenses, moneyforwardTokens, expenses, clientExpenses, invoiceUploads, monthlyPayrollRecords, payrollReimbursementItems, paymentRequests } from '@/lib/schema'
 import { and, eq, asc, isNull, sql } from 'drizzle-orm'
-import type { InvoiceAlertCounts, PaymentAlertCounts, CoveredClientLump } from '@/lib/ui-types'
+import type { InvoiceAlertCounts, PaymentAlertCounts, CoveredClientLump, MissingPrevMonthRows } from '@/lib/ui-types'
 import { nowJST, nextMonthOf } from '@/lib/dates'
 import { computeCarryOver } from '@/lib/carry-over'
 import { getValidAccessToken } from '@/lib/moneyforward'
@@ -9,6 +9,7 @@ import { ONE_TIME_TASK_WINDOW_DAYS } from '@/lib/config'
 import { clientLumpRowCondition } from '@/lib/monthly-records'
 import { coverRange, isCoveredByLump, monthIndex, remainingMonths } from '@/lib/lump-sum'
 import { findSubmittedInvoiceContractorIds } from '@/lib/invoice-reminder'
+import { findMissingPrevMonthRows, prevMonthTarget } from '@/lib/prev-month-rows'
 import DashboardClient from './components/dashboard-client'
 
 export default async function DashboardPage({
@@ -21,6 +22,7 @@ export default async function DashboardPage({
   const year = params.year ? Number(params.year) : today.getFullYear()
   const month = params.month ? Number(params.month) : today.getMonth() + 1
   const nextPayrollMonth = nextMonthOf(year, month)
+  const isViewingCurrentMonth = year === today.getFullYear() && month === today.getMonth() + 1
 
   const [
     records,
@@ -44,6 +46,7 @@ export default async function DashboardPage({
     nextMonthReimbursements,
     coveredClientLumpRows,
     submittedInvoiceContractorIds,
+    missingPrevMonthRows,
   ] = await Promise.all([
     db.query.monthlyRecords.findMany({
       where: and(eq(monthlyRecords.year, year), eq(monthlyRecords.month, month)),
@@ -171,6 +174,10 @@ export default async function DashboardPage({
     // 表示中の月（支払月）の請求書をすでに出している委託者。受領チェック前でも催促の対象から外れるため、
     // 「未提出リマインド（N名）」の人数を送信対象の抽出と同じ基準で数えるのに使う。
     findSubmittedInvoiceContractorIds(year, month),
+    // 前月の行が作られていない契約。月をまたいでから登録した契約に気づく場所は今月の画面なので、今月を表示しているときだけ探す。
+    isViewingCurrentMonth
+      ? findMissingPrevMonthRows()
+      : Promise.resolve<MissingPrevMonthRows>({ ...prevMonthTarget(), clientItems: [], assignments: [] }),
   ])
 
   const coveredClientLumps: CoveredClientLump[] = coveredClientLumpRows
@@ -293,6 +300,7 @@ export default async function DashboardPage({
       payrollReimbursements={payrollReimbursements}
       nextMonthReimbursements={nextMonthReimbursements}
       submittedInvoiceContractorIds={submittedInvoiceContractorIds}
+      missingPrevMonthRows={missingPrevMonthRows}
     />
   )
 }

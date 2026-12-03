@@ -127,6 +127,42 @@ export interface AdvanceBillingInfo {
   perMonthAmount: number
 }
 
+// ─── 前月の行が作られていない契約（lib/prev-month-rows）─────────────────────────────
+// 月をまたいでから「開始月＝前月」の契約をマスタに登録すると、前月の行がどこにも作られない。
+// ダッシュボードに出して、ボタンで前月の行を作れるようにするための一覧。
+export type PrevMonthRowKind = 'client' | 'assignment'
+
+export interface MissingPrevMonthClientItem {
+  billing_item_id: string
+  client_name: string
+  label: string
+  amount: number
+}
+
+export interface MissingPrevMonthAssignment {
+  assignment_id: string
+  contractor_name: string
+  client_name: string
+  role_name: string
+  amount: number
+}
+
+// year / month は対象の前月。今月以外を表示しているときは両方の配列を空で渡す（カードを出さない）。
+export interface MissingPrevMonthRows {
+  year: number
+  month: number
+  clientItems: MissingPrevMonthClientItem[]
+  assignments: MissingPrevMonthAssignment[]
+}
+
+// 前月の行を作る確認ダイアログの対象。title は確認文に出す名前（クライアント名・内訳名、または委託者名）。
+export interface PrevMonthRowTarget {
+  kind: PrevMonthRowKind
+  id: string
+  title: string
+  amount: number
+}
+
 // ─── 納品チェック（app/delivery）─────────────────────────────
 // 編集者スプレッドシートを読んで「対象月に納品すべき本数／実際に納品済みの本数」を数えた結果の1行。
 // システムはDBに書き込まず、この集計結果を表示するだけ（合否判定・請求書との照合は人が行う）。

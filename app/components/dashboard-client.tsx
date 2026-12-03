@@ -10,7 +10,7 @@ import Link from 'next/link'
 import { getLastDayOfMonth, getDueState, nextMonthOf, type DueState } from '@/lib/dates'
 import type { CarryOverGroup } from '@/lib/carry-over'
 import type { MonthlyGlobalTask, CustomGlobalTask, OneTimeTask, Expense, ClientExpense, MonthlyRecord, MonthlyClientRecord } from '@/lib/schema'
-import type { RecordWithRelations, ClientRecordWithClient, TaskItem, DeliveryCheckRow, InvoiceAlertCounts, PaymentAlertCounts, PayrollRecordWithRecipient, PayrollReimbursement, PayrollReimbursementInput, LumpSumTarget, LumpLaterRow, CoveredClientLump, AdvanceBillingTarget, AdvanceBillingInfo } from '@/lib/ui-types'
+import type { RecordWithRelations, ClientRecordWithClient, TaskItem, DeliveryCheckRow, InvoiceAlertCounts, PaymentAlertCounts, PayrollRecordWithRecipient, PayrollReimbursement, PayrollReimbursementInput, LumpSumTarget, LumpLaterRow, CoveredClientLump, AdvanceBillingTarget, AdvanceBillingInfo, MissingPrevMonthRows, PrevMonthRowTarget } from '@/lib/ui-types'
 import { DELIVERY_STATUS_LABEL, deliveryTone, deliveryTargetMonth, deliveryCacheKey, suggestedPayout } from '@/lib/delivery-status'
 import { PAYROLL_KIND_LABEL, payrollAmountsOfRecord, payrollDeductions, payrollNet, payrollTransferAmount, payrollReimbursementTotal, payrollReimbursementTotalsByRecipient } from '@/lib/payroll'
 import { PAYROLL_DEFAULT_PAY_DAY } from '@/lib/config'
@@ -1067,6 +1067,130 @@ function AdvanceBillingDialog({ target, onClose, onSubmit }: {
   )
 }
 
+// 前月の行が作られていない契約のお知らせ。月をまたいでからマスタに「開始月＝前月」の契約を登録すると、
+// 月次の行は今月分しか作られないため前月の行が抜ける。気づけるように今月の画面にだけ出す（lib/prev-month-rows）。
+// 作った直後は一覧が空になってもカードを残し、前月の画面へのリンクを出す（作った行は前月の画面で扱うため）。
+function MissingPrevMonthCard({ rows, notice, onRequest }: {
+  rows: MissingPrevMonthRows
+  notice: string | null
+  onRequest: (target: PrevMonthRowTarget) => void
+}) {
+  const { year: y, month: m, clientItems, assignments } = rows
+  const hasItems = clientItems.length + assignments.length > 0
+  if (!hasItems && !notice) return null
+  const prevHref = `/?year=${y}&month=${m}`
+  const itemRow = (key: string, name: React.ReactNode, amount: number, target: PrevMonthRowTarget) => (
+    <li key={key} className="flex flex-wrap items-center justify-between gap-2 rounded border border-warning/40 bg-card px-3 py-2">
+      <span className="min-w-0 flex-1 break-words">{name}</span>
+      <span className="shrink-0 font-medium text-foreground">¥{amount.toLocaleString()}</span>
+      <Button variant="outline" size="sm" className="h-11 w-full md:h-7 md:w-auto" type="button" onClick={() => onRequest(target)}>
+        {m}月に行を作る
+      </Button>
+    </li>
+  )
+  return (
+    <section className="rounded-lg border border-warning/40 bg-warning-subtle p-4 text-sm">
+      {hasItems && (
+        <>
+          <h2 className="text-sm font-semibold text-warning">{m}月分の行が作られていない契約があります</h2>
+          <p className="mt-1 text-xs text-muted-foreground">
+            {m}月が契約期間・支払期間に入っているのに、{m}月の行がありません。マスタの登録が月をまたいだときに起こります。別の方法で請求・支払い済みでなければ、{m}月に行を作ってください。
+          </p>
+        </>
+      )}
+      {clientItems.length > 0 && (
+        <div className="mt-3">
+          <h3 className="mb-1 text-xs font-semibold text-foreground">請求（クライアント）</h3>
+          <ul className="space-y-1.5">
+            {clientItems.map((it) => {
+              const label = it.label.trim()
+              const title = label ? `${it.client_name}（${label}）` : it.client_name
+              return itemRow(
+                `client-${it.billing_item_id}`,
+                <>
+                  {it.client_name}
+                  {label && <span className="text-muted-foreground"> · {label}</span>}
+                </>,
+                it.amount,
+                { kind: 'client', id: it.billing_item_id, title, amount: it.amount },
+              )
+            })}
+          </ul>
+        </div>
+      )}
+      {assignments.length > 0 && (
+        <div className="mt-3">
+          <h3 className="mb-1 text-xs font-semibold text-foreground">支払い（委託者）</h3>
+          <ul className="space-y-1.5">
+            {assignments.map((a) => itemRow(
+              `assignment-${a.assignment_id}`,
+              <>
+                {a.contractor_name}
+                <span className="text-muted-foreground">（{a.client_name} · {a.role_name}）</span>
+              </>,
+              a.amount,
+              { kind: 'assignment', id: a.assignment_id, title: `${a.contractor_name}（${a.client_name} · ${a.role_name}）`, amount: a.amount },
+            ))}
+          </ul>
+        </div>
+      )}
+      {notice && (
+        <p role="status" className={`${hasItems ? 'mt-3 ' : ''}flex flex-wrap items-center gap-x-2 gap-y-1 text-warning`}>
+          <span>{notice}</span>
+          <Link href={prevHref} className="shrink-0 font-medium text-warning underline underline-offset-2 hover:text-warning">
+            {y}年{m}月の画面を見る
+          </Link>
+        </p>
+      )}
+    </section>
+  )
+}
+
+// 前月の行を作る確認ダイアログ。作った行は画面から消せないため、取り消せないことをここで伝える。
+function PrevMonthRowDialog({ target, year, month, onClose, onSubmit }: {
+  target: PrevMonthRowTarget | null
+  year: number
+  month: number
+  onClose: () => void
+  onSubmit: (target: PrevMonthRowTarget) => Promise<void>
+}) {
+  const [saving, setSaving] = useState(false)
+  if (!target) return null
+  const isClient = target.kind === 'client'
+
+  async function submit() {
+    if (!target) return
+    setSaving(true)
+    await onSubmit(target)
+    setSaving(false)
+  }
+
+  return (
+    <FormDialog open onClose={onClose} title={`${month}月に行を作る`}>
+      <div className="space-y-3 text-sm">
+        <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+          <dt className="text-muted-foreground">対象</dt>
+          <dd className="min-w-0 break-words">{target.title}</dd>
+          <dt className="text-muted-foreground">作る行</dt>
+          <dd>{year}年{month}月の{isClient ? '請求' : '支払い'}</dd>
+          <dt className="text-muted-foreground">金額</dt>
+          <dd>¥{target.amount.toLocaleString()}</dd>
+        </dl>
+        <ul className="list-disc space-y-1 pl-4 text-xs text-muted-foreground">
+          <li>作った行は画面から消せないため、取り消せません。</li>
+          <li>別の方法ですでに{isClient ? '請求' : '支払い'}済みなら作らないでください（二重に{isClient ? '請求' : '支払い'}することになります）。</li>
+        </ul>
+        <div className="flex justify-end gap-2 pt-2">
+          <Button variant="outline" size="sm" className="h-11 md:h-7" type="button" onClick={onClose}>キャンセル</Button>
+          <Button size="sm" className="h-11 md:h-7" type="button" onClick={submit} disabled={saving}>
+            {saving ? '作成中…' : '行を作る'}
+          </Button>
+        </div>
+      </div>
+    </FormDialog>
+  )
+}
+
 // 立替明細の一覧（表示中の月の分と、翌月の給与で返す分の両方で使う）。
 // 削除の確認待ちはダイアログ側で1つだけ持つ（2つの一覧で同時に確認中にならないように）。
 function ReimbursementItemList({ items, pendingDelete, onRequestDelete, onCancelDelete, onEdit, onDelete }: {
@@ -1418,10 +1542,12 @@ interface Props {
   nextMonthReimbursements: PayrollReimbursement[]
   // 表示中の月の請求書を（判定中・保留・NGも含めて）すでに出している委託者のID。催促の対象から外れる。
   submittedInvoiceContractorIds: string[]
+  // 前月の行が作られていない契約。今月以外を表示しているときは空。
+  missingPrevMonthRows: MissingPrevMonthRows
 }
 
 export default function DashboardClient({
-  year, month, records, clientRecords, coveredClientLumps, globalTask, customTasks: initialCustomTasks, oneTimeTasks: initialOneTimeTasks, oneTimeWindowDays, today, priorBilledCounts, paidCounts, assignmentPaymentCounts, expenses: initialExpenses, clientExpenses: initialClientExpenses, mfExpense: initialMfExpense, mfConnected, mfExpired, mfError, mfJustConnected, carryOver, invoiceAlert, paymentAlert, payrollRecords, payrollReimbursements, nextMonthReimbursements, submittedInvoiceContractorIds,
+  year, month, records, clientRecords, coveredClientLumps, globalTask, customTasks: initialCustomTasks, oneTimeTasks: initialOneTimeTasks, oneTimeWindowDays, today, priorBilledCounts, paidCounts, assignmentPaymentCounts, expenses: initialExpenses, clientExpenses: initialClientExpenses, mfExpense: initialMfExpense, mfConnected, mfExpired, mfError, mfJustConnected, carryOver, invoiceAlert, paymentAlert, payrollRecords, payrollReimbursements, nextMonthReimbursements, submittedInvoiceContractorIds, missingPrevMonthRows,
 }: Props) {
   const router = useRouter()
   const [, startTransition] = useTransition()
@@ -1475,6 +1601,10 @@ export default function DashboardClient({
   const [lumpTarget, setLumpTarget] = useState<LumpSumTarget | null>(null)
   // 「続きの月を請求する」確認ダイアログの対象。
   const [advanceTarget, setAdvanceTarget] = useState<AdvanceBillingTarget | null>(null)
+  // 前月の行が作られていない契約。作った分はこの一覧から外す。
+  const [localMissingPrev, setLocalMissingPrev] = useState(missingPrevMonthRows)
+  const [prevRowTarget, setPrevRowTarget] = useState<PrevMonthRowTarget | null>(null)
+  const [prevRowNotice, setPrevRowNotice] = useState<string | null>(null)
   // まとめを取り消すときの確認待ち（金額が1か月分に戻るため、チェックを外すときと同じ誤タップ防止）。
   const [pendingLumpUndo, setPendingLumpUndo] = useState<{ kind: LumpSumTarget['kind']; id: string } | null>(null)
   const [pendingSkipId, setPendingSkipId] = useState<string | null>(null)
@@ -2395,6 +2525,34 @@ export default function DashboardClient({
     }
   }
 
+  // 前月の行を作る。作った行は前月の画面に出るもので、この画面の一覧には足さない。
+  async function submitPrevMonthRow(target: PrevMonthRowTarget) {
+    const pm = localMissingPrev.month
+    try {
+      const res = await fetch('/api/checklist/prev-month-rows', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: target.kind, id: target.id }),
+      })
+      const data = (await res.json().catch(() => null)) as { error?: string } | null
+      if (!res.ok) {
+        showError(data?.error ?? `${pm}月の行を作れませんでした。もう一度お試しください。`)
+        return
+      }
+      setLocalMissingPrev((prev) => ({
+        ...prev,
+        clientItems: target.kind === 'client' ? prev.clientItems.filter((it) => it.billing_item_id !== target.id) : prev.clientItems,
+        assignments: target.kind === 'assignment' ? prev.assignments.filter((a) => a.assignment_id !== target.id) : prev.assignments,
+      }))
+      setPrevRowNotice(`${target.title}を${pm}月の画面に追加しました。`)
+      setPrevRowTarget(null)
+      // 前月の未完了（繰越バナー）はサーバーが数えるので取り直しておく。
+      startTransition(() => router.refresh())
+    } catch {
+      showError(`${pm}月の行を作れませんでした。通信状況をご確認ください。`)
+    }
+  }
+
   const renderClientLump = (cr: ClientRecordWithClient, clientName: string) => {
     const isAdvance = cr.covers_from != null
     const covering = coveringLumpByItem.get(cr.billing_item_id)
@@ -3060,6 +3218,9 @@ export default function DashboardClient({
           ))}
         </div>
       )}
+
+      {/* 前月の行が作られていない契約（今月を表示しているときだけサーバーから届く） */}
+      <MissingPrevMonthCard rows={localMissingPrev} notice={prevRowNotice} onRequest={setPrevRowTarget} />
 
       {/* この月の未完了（過去月のみ。当月は「今日やること」が担当する） */}
       {monthPending.length > 0 && (
@@ -4177,6 +4338,14 @@ export default function DashboardClient({
         target={advanceTarget}
         onClose={() => setAdvanceTarget(null)}
         onSubmit={submitAdvanceBilling}
+      />
+
+      <PrevMonthRowDialog
+        target={prevRowTarget}
+        year={localMissingPrev.year}
+        month={localMissingPrev.month}
+        onClose={() => setPrevRowTarget(null)}
+        onSubmit={submitPrevMonthRow}
       />
 
       <PayrollAmountsDialog

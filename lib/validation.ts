@@ -507,6 +507,13 @@ export const advanceBillingCreateSchema = advanceBillingQuerySchema.extend({
   total_amount: lumpSumCreateSchema.shape.total_amount,
 })
 
+// 前月の行が作られていない契約に、前月の行を作る（/api/checklist/prev-month-rows）。
+// 対象の月は受け取らない（サーバーが今日の前月に決める。任意の月に行を作れないようにするため）。
+export const prevMonthRowCreateSchema = z.object({
+  kind: z.enum(['client', 'assignment'], { message: '作る行の種類の指定が不正です' }),
+  id: z.uuid({ message: '対象の指定が不正です' }),
+})
+
 type ParseResult<T> = { ok: true; data: T } | { ok: false; message: string }
 
 // スキーマで body を検証し、失敗時は最初のエラーメッセージ（利用者向け）を返す。
