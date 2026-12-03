@@ -8,6 +8,7 @@ import { nowJST, getLastDayOfMonth, isInReminderWindow, TZ } from '@/lib/dates'
 import { fromZonedTime } from 'date-fns-tz'
 import { generateMonthlyRecords } from '@/lib/monthly-records'
 import { computeCarryOver } from '@/lib/carry-over'
+import { withholdingTaskFor } from '@/lib/withholding'
 import { recordCronSuccess, checkCronStale } from '@/lib/cron-monitor'
 import { payrollAmountsOfRecord, payrollReimbursementTotalsByRecipient, payrollTransferAmount } from '@/lib/payroll'
 import { peekExpenseUploadToken } from '@/lib/expense-token'
@@ -193,8 +194,10 @@ export async function GET(req: NextRequest) {
     if (remindDay20 && !globalTask?.payment_report_confirmed_at) {
       globalLines.push(`  □ 支払・報酬 請求書チェック出し（期日: 20日）${overdueMark(day, 20)}`)
     }
-    if (remindLastDay && !globalTask?.withholding_confirmed_at) {
-      globalLines.push(`  □ 源泉所得税確認（期日: 月末）${overdueMark(day, lastDay)}`)
+    // 源泉所得税は納期の特例で年2回（7月・1月）の納付月にだけ催促する。
+    const withholding = withholdingTaskFor(month)
+    if (withholding && isInReminderWindow(day, withholding.dueDay) && !globalTask?.withholding_confirmed_at) {
+      globalLines.push(`  □ ${withholding.label}（期日: ${withholding.dueDay}日）${overdueMark(day, withholding.dueDay)}`)
     }
     if (globalLines.length > 0) sections.push('■ グローバルタスク\n' + globalLines.join('\n'))
 

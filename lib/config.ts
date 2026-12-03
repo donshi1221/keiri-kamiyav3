@@ -329,6 +329,15 @@ export const PAYROLL_KINDS = ['executive', 'employee'] as const
 // サーバーで25以外にすると画面の案内文とリマインドの期日が食い違ってしまう。
 export const PAYROLL_DEFAULT_PAY_DAY = 25
 
+// 源泉所得税（給与分）の納付スケジュール。
+// 「納期の特例」（給与の支払を受ける人が常時10人未満で、税務署へ申請済み）を使っているため、
+// 毎月ではなく年2回、半年分をまとめて納める（1〜6月分は7月10日まで、7〜12月分は翌年1月20日まで）。
+// ダッシュボードのタスク・繰越・リマインドはこの一覧にある月だけ「源泉所得税の納付」を出す。
+export const WITHHOLDING_PAYMENT_SCHEDULE = [
+  { month: 7, dueDay: 10, periodLabel: '1〜6月分' },
+  { month: 1, dueDay: 20, periodLabel: '前年7〜12月分' },
+] as const
+
 // ─── マスタ画面の「アサインを追加」を開くURLのクエリ名 ─────────────────────────
 // 請求書チェックの「担当を追加」ボタン（送る側）とマスタ画面（受ける側）で同じ名前を使うために1か所に置く。
 export const MASTER_ADD_ASSIGNMENT_PARAMS = { flag: 'add_assignment', contractor: 'contractor', client: 'client' } as const

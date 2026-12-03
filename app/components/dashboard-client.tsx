@@ -14,6 +14,7 @@ import type { RecordWithRelations, ClientRecordWithClient, TaskItem, DeliveryChe
 import { DELIVERY_STATUS_LABEL, deliveryTone, deliveryTargetMonth, deliveryCacheKey, suggestedPayout } from '@/lib/delivery-status'
 import { PAYROLL_KIND_LABEL, payrollAmountsOfRecord, payrollDeductions, payrollNet, payrollTransferAmount, payrollReimbursementTotal, payrollReimbursementTotalsByRecipient } from '@/lib/payroll'
 import { PAYROLL_DEFAULT_PAY_DAY } from '@/lib/config'
+import { withholdingTaskFor } from '@/lib/withholding'
 import { clientLumpBlockReason, payoutLumpBlockReason, remainingMonths, lumpPeriodText, lumpSkipNote, laterRowsInRange, coveredLumpNote, coverPeriodLabel, advanceSkipNote, isClientOverBilled } from '@/lib/lump-sum'
 import TodayTasks from './today-tasks'
 import ErrorToast from './error-toast'
@@ -2084,7 +2085,8 @@ export default function DashboardClient({
     Math.min(r.payroll_recipients?.pay_day ?? PAYROLL_DEFAULT_PAY_DAY, lastDay)
   const payrollDueState = (r: PayrollRecordWithRecipient): DueState =>
     isCurrentMonth ? getDueState(day, payrollDueDay(r), r.paid_at) : (r.paid_at ? 'done' : 'upcoming')
-  // 源泉所得税は毎月まとめて納付するため、給与分の合計を1か所に出す（納付額を人が数え直さずに済む）。
+  // 源泉所得税は半年分をまとめて納付する（納期の特例）ため、月ごとの給与分の合計を1か所に出す
+  //（納付時に半年分を足し上げるとき、各月の額を人が数え直さずに済む）。
   const payrollIncomeTaxTotal = localPayrollRecords.reduce((s, r) => s + r.income_tax_snapshot, 0)
   // 立替は人ごとに畳んでおく。行の描画とダイアログの両方で使うため、毎回 filter を書かずに済ませる。
   const reimbursementTotals = payrollReimbursementTotalsByRecipient(localReimbursements)
@@ -2334,10 +2336,14 @@ export default function DashboardClient({
     }
   }
 
+  // 源泉所得税は納期の特例で年2回（7月・1月）しか納めないため、表示中の月が納付月のときだけ並べる。
+  const withholdingTask = withholdingTaskFor(month)
   const globalTaskDefs = [
     { field: 'expense_confirmed_at' as const, label: '社長経費確認', dueLabel: '10日まで', dueDay: 10, windowDays: 5 },
     { field: 'payment_report_confirmed_at' as const, label: '支払・報酬 請求書チェック出し', dueLabel: '20日まで', dueDay: 20, windowDays: 3 },
-    { field: 'withholding_confirmed_at' as const, label: '源泉所得税確認', dueLabel: '月末まで', dueDay: lastDay, windowDays: 4 },
+    ...(withholdingTask
+      ? [{ field: 'withholding_confirmed_at' as const, label: withholdingTask.label, dueLabel: withholdingTask.dueLabel, dueDay: withholdingTask.dueDay, windowDays: 4 }]
+      : []),
   ]
   // 期日判定は「今日」基準なので、過去月にそのまま使うと未完了が「対応期間前」に見えてしまう。
   // ダッシュボードは当月までしか進めないため当月以外＝過去月とみなし、未完了は期限超過として出す。
@@ -4321,7 +4327,7 @@ export default function DashboardClient({
               )
             })}
           </div>
-          {/* 源泉所得税は月ごとにまとめて納付するため、控除の合計をカード内に併記する。 */}
+          {/* 源泉所得税は半年分をまとめて納付するため、足し上げに使えるよう月ごとの控除の合計をカード内に併記する。 */}
           <p className="mt-3 border-t pt-3 text-xs text-muted-foreground">
             今月の源泉所得税（給与分）: <span className="font-semibold text-foreground">¥{payrollIncomeTaxTotal.toLocaleString()}</span>
           </p>

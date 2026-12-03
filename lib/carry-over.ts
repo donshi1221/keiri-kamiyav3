@@ -1,5 +1,6 @@
 import { formatInTimeZone } from 'date-fns-tz'
 import { TZ } from './dates'
+import { withholdingTaskFor } from './withholding'
 
 export interface CarryOverGroup {
   year: number
@@ -66,10 +67,12 @@ export function computeCarryOver(
     if (!r.payment_confirmed_at) bump(r.year, r.month, '入金確認')
   }
   // ラベルはダッシュボードの globalTaskDefs と同一文言にする（同じタスクが別名で出ると混乱するため）。
+  // 源泉所得税は納期の特例で年2回しか納めないため、納付月以外は未チェックでも繰越に出さない。
   for (const g of globalTasks) {
     if (!g.expense_confirmed_at) bump(g.year, g.month, '社長経費確認')
     if (!g.payment_report_confirmed_at) bump(g.year, g.month, '支払・報酬 請求書チェック出し')
-    if (!g.withholding_confirmed_at) bump(g.year, g.month, '源泉所得税確認')
+    const withholding = withholdingTaskFor(g.month)
+    if (withholding && !g.withholding_confirmed_at) bump(g.year, g.month, withholding.label)
   }
 
   // カスタムタスクは月ごとの行を持たないため、そのままでは何月まで遡るべきか決まらない。
