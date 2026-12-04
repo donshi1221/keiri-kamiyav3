@@ -17,7 +17,8 @@ import ErrorToast from '@/app/components/error-toast'
 import { FormDialog } from '@/app/components/form-dialog'
 import { Plus, Trash2 } from 'lucide-react'
 import type { Contractor, Client, Assignment, ClientBillingItem, PayrollRecipient } from '@/lib/schema'
-import type { GoogleDriveStatus, PayrollKind, RecurringReimbursementWithRecipient } from '@/lib/ui-types'
+import type { ContractPeriod, ContractPeriodSummary, GoogleDriveStatus, PayrollKind, RecurringReimbursementWithRecipient } from '@/lib/ui-types'
+import { contractPeriod, summarizeContractPeriods } from '@/lib/contract-period'
 import { MASTER_ADD_ASSIGNMENT_PARAMS, PAYROLL_KINDS, PAYROLL_DEFAULT_PAY_DAY } from '@/lib/config'
 import { PAYROLL_KIND_LABEL, payrollAmountsOfRecipient, payrollDeductions, payrollNet } from '@/lib/payroll'
 import { nowJST } from '@/lib/dates'
@@ -40,6 +41,55 @@ function clientVideoCount(cl: ClientWithItems): number {
     .reduce((sum, it) => sum + (it.monthly_video_count ?? 0), 0)
 }
 
+// クライアントの有効な請求内訳それぞれの期間。初回のみの内訳は請求月の1か月だけの期間になる。
+function clientBillingPeriods(cl: ClientWithItems, today: { year: number; month: number }): ContractPeriod[] {
+  return (cl.billing_items ?? [])
+    .filter((it) => it.active)
+    .map((it) => contractPeriod(it.contract_start, it.contract_months, today))
+}
+
+function formatYearMonth({ year, month }: { year: number; month: number }): string {
+  return `${year}年${month}月`
+}
+
+// 契約1件の期間。停止中の行はもう行が作られないため、終わりの月を目立たせず、残りの月数や「継続」も出さない。
+function PeriodText({ period, unit, active }: { period: ContractPeriod; unit: '回' | 'ヶ月'; active: boolean }) {
+  if (period.kind === 'open') {
+    return (
+      <>
+        {period.start ? `${formatYearMonth(period.start)}〜 ` : ''}
+        {active && <span className="whitespace-nowrap">継続（終了月なし）</span>}
+      </>
+    )
+  }
+  const note = !active ? null
+    : period.state === 'before' ? '開始前'
+    : period.state === 'active' ? `残り${period.remaining}か月`
+    : null
+  return (
+    <>
+      {formatYearMonth(period.start)}〜
+      <span className={`whitespace-nowrap ${active ? 'font-semibold text-foreground' : ''}`}>
+        {formatYearMonth(period.end)}{period.state === 'ended' ? 'で終了' : 'まで'}
+      </span>
+      <span className="whitespace-nowrap">（全{period.total}{unit}{note ? `・${note}` : ''}）</span>
+    </>
+  )
+}
+
+// 複数の契約をまとめた「いつまで」。prefix は「支払い」「請求」など、何の期限かを表す言葉。
+function PeriodSummaryText({ prefix, summary }: { prefix: string; summary: ContractPeriodSummary }) {
+  if (summary.kind === 'open') return <>{prefix}は継続（終了月なし）</>
+  return (
+    <>
+      {prefix}は
+      <span className="whitespace-nowrap font-semibold text-foreground">
+        {formatYearMonth(summary.end)}{summary.kind === 'ended' ? 'で終了' : 'まで'}
+      </span>
+    </>
+  )
+}
+
 // 「編集」「削除」などのテキストリンク用。スマホでは実効タップ領域を 44px 高にし、
 // 広げた分は負マージンで打ち消して行の高さ（＝文字の高さ）を変えない。md 以上は元の詰めた表示に戻す。
 const TAP_TEXT_LINK = 'inline-flex min-h-11 items-center px-2 -my-3.5 md:min-h-0 md:p-0 md:my-0'
@@ -56,6 +106,11 @@ const ONE_TIME_DEFAULT_LABEL = '初期費用'
 function currentMonthValue(): string {
   const d = nowJST()
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+}
+
+function currentYearMonth(): { year: number; month: number } {
+  const d = nowJST()
+  return { year: d.getFullYear(), month: d.getMonth() + 1 }
 }
 
 // 前月（YYYY-MM）。月次記録は自動では当月ぶんしか生成されず、前月の行だけはダッシュボードから作れる
@@ -1215,6 +1270,13 @@ function ContractorTab({ contractors, assignments, clients, onRefresh, onError }
       ) : (
         contractors.map((c) => {
           const myAssignments = assignments.filter((a) => a.contractor_id === c.id)
+          const today = currentYearMonth()
+          const isEditor = c.contractor_type === 'video_editor'
+          // 編集者のアサインは支払期間を持たないため、見出しの「いつまで」は代行者だけに出す。
+          const periodSummary = isEditor ? null : summarizeContractPeriods(
+            myAssignments.filter((a) => a.active).map((a) => contractPeriod(a.payment_start_month, a.payment_count, today)),
+            today,
+          )
           return (
             <div key={c.id} className="rounded-lg border bg-card">
               <div className="flex flex-wrap items-center gap-3 px-4 py-3 border-b">
@@ -1228,6 +1290,11 @@ function ContractorTab({ contractors, assignments, clients, onRefresh, onError }
                 {c.email && <span className="text-xs text-muted-foreground">{c.email}</span>}
                 <button onClick={() => setEditContractor(c)} className={`text-xs text-info hover:underline ${TAP_TEXT_LINK}`}>編集</button>
                 <button onClick={() => setDeleteTarget(c)} className={`text-xs text-danger hover:underline ${TAP_TEXT_LINK}`}>削除</button>
+                {periodSummary && (
+                  <span className="basis-full text-sm text-muted-foreground">
+                    <PeriodSummaryText prefix="支払い" summary={periodSummary} />
+                  </span>
+                )}
               </div>
               <div className="px-4 py-2">
                 <div className="flex items-center justify-between mb-2">
@@ -1262,17 +1329,15 @@ function ContractorTab({ contractors, assignments, clients, onRefresh, onError }
                                 {' '}フル納品 ¥{fullDelivery.toLocaleString()}（¥{c.unit_price.toLocaleString()}×{videoCount}本）
                               </span>
                             )}
-                            {c.contractor_type === 'video_editor' ? (
+                            {isEditor ? (
                               // 編集者は「支払い期間」ではなく、支払い確認済みの実績（回数・本数）を積み上げ表示する。
                               <span className="block text-xs text-muted-foreground">
                                 支払い回数: {a.paid_count ?? 0}回 / 支払った本数: {a.paid_video_count ?? 0}本
                               </span>
                             ) : (
-                              (a.payment_start_month || a.payment_count) && (
-                                <span className="block text-xs text-muted-foreground">
-                                  支払期間: {a.payment_start_month ? a.payment_start_month.slice(0, 7) : '設定なし'}から {a.payment_count ? `${a.payment_count}回` : '継続'}
-                                </span>
-                              )
+                              <span className="block text-xs text-muted-foreground">
+                                支払期間: <PeriodText period={contractPeriod(a.payment_start_month, a.payment_count, today)} unit="回" active={a.active} />
+                              </span>
                             )}
                           </span>
                           <button onClick={() => setEditAssign(a)} className={`text-xs text-info hover:underline ${TAP_TEXT_LINK}`}>編集</button>
@@ -1532,6 +1597,8 @@ function ClientTab({ clients, contractors, assignments, onRefresh, onError }: {
             .filter((it) => it.one_time && it.contract_start && it.contract_start.slice(0, 7) >= thisMonth)
             .reduce((sum, it) => sum + it.billing_amount, 0)
           const totalVideoCount = clientVideoCount(cl)
+          const today = currentYearMonth()
+          const billingSummary = summarizeContractPeriods(clientBillingPeriods(cl, today), today)
           return (
             <div key={cl.id} className="rounded-lg border bg-card">
               <div className="flex flex-wrap items-center gap-3 px-4 py-3 border-b">
@@ -1547,6 +1614,11 @@ function ClientTab({ clients, contractors, assignments, onRefresh, onError }: {
                 )}
                 <button onClick={() => setEditClient(cl)} className={`text-xs text-info hover:underline ${TAP_TEXT_LINK}`}>編集</button>
                 <button onClick={() => setDeleteTarget(cl)} className={`text-xs text-danger hover:underline ${TAP_TEXT_LINK}`}>削除</button>
+                {billingSummary && (
+                  <span className="basis-full text-sm text-muted-foreground">
+                    <PeriodSummaryText prefix="請求" summary={billingSummary} />
+                  </span>
+                )}
               </div>
               {/* 請求内訳の一覧（金額・契約期間・停止中を一目で確認） */}
               {items.length > 0 && (
@@ -1569,10 +1641,9 @@ function ClientTab({ clients, contractors, assignments, onRefresh, onError }: {
                             初回のみ{it.contract_start ? `・${formatBillingMonth(it.contract_start)}` : ''}
                           </span>
                         )}
-                        {!it.one_time && it.contract_start && (
+                        {!it.one_time && (
                           <span className="text-xs text-muted-foreground">
-                            {it.contract_start.slice(0, 7)}
-                            {it.contract_months ? `〜${it.contract_months}ヶ月` : '〜'}
+                            <PeriodText period={contractPeriod(it.contract_start, it.contract_months, today)} unit="ヶ月" active={it.active} />
                           </span>
                         )}
                         {!it.active && <span className="text-xs text-muted-foreground">（停止中）</span>}

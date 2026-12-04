@@ -868,6 +868,31 @@ export interface RecurringReimbursementInput {
   active?: boolean
 }
 
+// ─── マスタ管理の支払期間・請求期間（lib/contract-period）─────────────────────────
+// 開始月と回数（月数）の両方が決まっている契約。remaining は今月を含めた残りの月数
+// （開始前は全期間、終了後は 0）。
+export interface FixedContractPeriod {
+  kind: 'fixed'
+  start: { year: number; month: number }
+  end: { year: number; month: number }
+  total: number
+  remaining: number
+  state: 'before' | 'active' | 'ended'
+}
+
+// 開始月か回数のどちらかが無く、終わりが決まっていない契約。start は開始月だけ登録されているときに入る。
+export interface OpenContractPeriod {
+  kind: 'open'
+  start: { year: number; month: number } | null
+}
+
+export type ContractPeriod = FixedContractPeriod | OpenContractPeriod
+
+// 複数の契約をまとめた「いつまで続くか」。カードの見出しに使う。
+export type ContractPeriodSummary =
+  | { kind: 'open' }
+  | { kind: 'until' | 'ended'; end: { year: number; month: number } }
+
 // ─── Googleドライブ保存（lib/google-drive）─────────────────────────────
 // disabled は「環境変数が未設定＝この機能を使わない運用」。失敗(error)と区別できないと、
 // 機能を使っていない人にまで保存失敗の記録が出てしまうため、別の値として返す。
