@@ -34,10 +34,16 @@ type AssignmentWithRelations = Assignment & {
 // GET /api/master/clients はクライアントに請求内訳(billing_items)をぶら下げて返す。
 type ClientWithItems = Client & { billing_items: ClientBillingItem[] }
 
-// クライアントの月本数は請求内訳ごとに持つため、有効な内訳の合計を「そのクライアントの月本数」として扱う。
-function clientVideoCount(cl: ClientWithItems): number {
+// 今月以降も請求がある内訳（開始前を含む）。契約期間が終わった内訳は停止していなくても請求が立たないため、
+// 月額や月本数に足すと、内訳を更新して足したクライアントが二重に数えられる。
+function ongoingBillingItems(cl: ClientWithItems, today: { year: number; month: number }): ClientBillingItem[] {
   return (cl.billing_items ?? [])
-    .filter((it) => it.active)
+    .filter((it) => it.active && isNotEnded(contractPeriod(it.contract_start, it.contract_months, today)))
+}
+
+// クライアントの月本数は請求内訳ごとに持つため、続いている内訳の合計を「そのクライアントの月本数」として扱う。
+function clientVideoCount(cl: ClientWithItems): number {
+  return ongoingBillingItems(cl, currentYearMonth())
     .reduce((sum, it) => sum + (it.monthly_video_count ?? 0), 0)
 }
 
@@ -1598,9 +1604,8 @@ function ClientTab({ clients, contractors, assignments, onRefresh, onError }: {
     const items = cl.billing_items ?? []
     const activeItems = items.filter((it) => it.active)
     // 毎月入ってくる額（月額）と1回だけの額（初期費用）は性質が違うので分けて出す。
-    // 契約期間が終わった内訳は停止していなくても請求が立たないので、月額に足さない。
-    const monthlyBilling = activeItems
-      .filter((it) => !it.one_time && isNotEnded(contractPeriod(it.contract_start, it.contract_months, today)))
+    const monthlyBilling = ongoingBillingItems(cl, today)
+      .filter((it) => !it.one_time)
       .reduce((sum, it) => sum + it.billing_amount, 0)
     // 請求済み（請求月が過去）の初期費用を出し続けると、これから入るお金と誤解するため当月以降だけ。
     const thisMonth = currentMonthValue()
