@@ -46,7 +46,7 @@ export function isBillingEnded(summary: ContractPeriodSummary | null, itemCount:
   return summary === null || summary.kind === 'ended'
 }
 
-// 今月以降にまだ支払いがある（開始前を含む）。
-export function hasPaymentLeft(period: ContractPeriod): boolean {
+// 今月以降にまだ支払い・請求がある（開始前を含む）。
+export function isNotEnded(period: ContractPeriod): boolean {
   return period.kind === 'open' || period.state !== 'ended'
 }

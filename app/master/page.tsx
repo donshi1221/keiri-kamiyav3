@@ -18,7 +18,7 @@ import { FormDialog } from '@/app/components/form-dialog'
 import { ChevronRight, Plus, Trash2 } from 'lucide-react'
 import type { Contractor, Client, Assignment, ClientBillingItem, PayrollRecipient } from '@/lib/schema'
 import type { ContractPeriod, ContractPeriodSummary, GoogleDriveStatus, PayrollKind, RecurringReimbursementWithRecipient } from '@/lib/ui-types'
-import { contractPeriod, hasPaymentLeft, isBillingEnded, summarizeContractPeriods } from '@/lib/contract-period'
+import { contractPeriod, isBillingEnded, isNotEnded, summarizeContractPeriods } from '@/lib/contract-period'
 import { MASTER_ADD_ASSIGNMENT_PARAMS, PAYROLL_KINDS, PAYROLL_DEFAULT_PAY_DAY } from '@/lib/config'
 import { PAYROLL_KIND_LABEL, payrollAmountsOfRecipient, payrollDeductions, payrollNet } from '@/lib/payroll'
 import { nowJST } from '@/lib/dates'
@@ -1513,7 +1513,7 @@ function ClientTab({ clients, contractors, assignments, onRefresh, onError }: {
     // 編集者のアサインは支払期間を持たないため判定に含めない。
     const paymentLeft = ended && assignments.some((a) =>
       a.client_id === cl.id && a.active && a.contractors?.contractor_type === 'daiko'
-        && hasPaymentLeft(contractPeriod(a.payment_start_month, a.payment_count, today)),
+        && isNotEnded(contractPeriod(a.payment_start_month, a.payment_count, today)),
     )
     return { cl, billingSummary, ended, paymentLeft }
   })
@@ -1598,7 +1598,10 @@ function ClientTab({ clients, contractors, assignments, onRefresh, onError }: {
     const items = cl.billing_items ?? []
     const activeItems = items.filter((it) => it.active)
     // 毎月入ってくる額（月額）と1回だけの額（初期費用）は性質が違うので分けて出す。
-    const monthlyBilling = activeItems.filter((it) => !it.one_time).reduce((sum, it) => sum + it.billing_amount, 0)
+    // 契約期間が終わった内訳は停止していなくても請求が立たないので、月額に足さない。
+    const monthlyBilling = activeItems
+      .filter((it) => !it.one_time && isNotEnded(contractPeriod(it.contract_start, it.contract_months, today)))
+      .reduce((sum, it) => sum + it.billing_amount, 0)
     // 請求済み（請求月が過去）の初期費用を出し続けると、これから入るお金と誤解するため当月以降だけ。
     const thisMonth = currentMonthValue()
     const oneTimeBilling = activeItems
