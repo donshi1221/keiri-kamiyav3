@@ -38,3 +38,15 @@ export function summarizeContractPeriods(periods: ContractPeriod[], today: YearM
   const ended = latest < monthIndex(today.year, today.month)
   return { kind: ended ? 'ended' : 'until', end: yearMonthOfIndex(latest) }
 }
+
+// 請求が終わった契約先かどうか。有効な内訳がすべて終了月を過ぎたか、内訳がすべて停止中（summary が null）の場合。
+// 内訳が1件も無いのは登録直後などで「終わった」とは言えないため含めない。
+export function isBillingEnded(summary: ContractPeriodSummary | null, itemCount: number): boolean {
+  if (itemCount === 0) return false
+  return summary === null || summary.kind === 'ended'
+}
+
+// 今月以降にまだ支払いがある（開始前を含む）。
+export function hasPaymentLeft(period: ContractPeriod): boolean {
+  return period.kind === 'open' || period.state !== 'ended'
+}

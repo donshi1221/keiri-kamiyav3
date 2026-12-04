@@ -15,10 +15,10 @@ import {
 } from '@/components/ui/alert-dialog'
 import ErrorToast from '@/app/components/error-toast'
 import { FormDialog } from '@/app/components/form-dialog'
-import { Plus, Trash2 } from 'lucide-react'
+import { ChevronRight, Plus, Trash2 } from 'lucide-react'
 import type { Contractor, Client, Assignment, ClientBillingItem, PayrollRecipient } from '@/lib/schema'
 import type { ContractPeriod, ContractPeriodSummary, GoogleDriveStatus, PayrollKind, RecurringReimbursementWithRecipient } from '@/lib/ui-types'
-import { contractPeriod, summarizeContractPeriods } from '@/lib/contract-period'
+import { contractPeriod, hasPaymentLeft, isBillingEnded, summarizeContractPeriods } from '@/lib/contract-period'
 import { MASTER_ADD_ASSIGNMENT_PARAMS, PAYROLL_KINDS, PAYROLL_DEFAULT_PAY_DAY } from '@/lib/config'
 import { PAYROLL_KIND_LABEL, payrollAmountsOfRecipient, payrollDeductions, payrollNet } from '@/lib/payroll'
 import { nowJST } from '@/lib/dates'
@@ -1503,6 +1503,23 @@ function ClientTab({ clients, contractors, assignments, onRefresh, onError }: {
   const [deactivateTarget, setDeactivateTarget] = useState<{ id: string; label: string } | null>(null)
   const [deleteAssignTarget, setDeleteAssignTarget] = useState<{ id: string; label: string } | null>(null)
   const [reactivateTarget, setReactivateTarget] = useState<{ id: string; label: string } | null>(null)
+  const [endedOpen, setEndedOpen] = useState(false)
+
+  const today = currentYearMonth()
+  const clientRows = clients.map((cl) => {
+    const billingSummary = summarizeContractPeriods(clientBillingPeriods(cl, today), today)
+    const ended = isBillingEnded(billingSummary, cl.billing_items?.length ?? 0)
+    // 請求が終わっても代行者への支払いが残っていることがあり、折りたたむと見落とすので印を付ける。
+    // 編集者のアサインは支払期間を持たないため判定に含めない。
+    const paymentLeft = ended && assignments.some((a) =>
+      a.client_id === cl.id && a.active && a.contractors?.contractor_type === 'daiko'
+        && hasPaymentLeft(contractPeriod(a.payment_start_month, a.payment_count, today)),
+    )
+    return { cl, billingSummary, ended, paymentLeft }
+  })
+  const endedRows = clientRows.filter((r) => r.ended)
+  const currentRows = clientRows.filter((r) => !r.ended)
+  const paymentLeftCount = endedRows.filter((r) => r.paymentLeft).length
 
   async function confirmDeleteClient() {
     if (!deleteTarget) return
@@ -1576,6 +1593,118 @@ function ClientTab({ clients, contractors, assignments, onRefresh, onError }: {
     }
   }
 
+  function renderClientCard({ cl, billingSummary, paymentLeft }: (typeof clientRows)[number]) {
+    const myAssignments = assignments.filter((a) => a.client_id === cl.id)
+    const items = cl.billing_items ?? []
+    const activeItems = items.filter((it) => it.active)
+    // 毎月入ってくる額（月額）と1回だけの額（初期費用）は性質が違うので分けて出す。
+    const monthlyBilling = activeItems.filter((it) => !it.one_time).reduce((sum, it) => sum + it.billing_amount, 0)
+    // 請求済み（請求月が過去）の初期費用を出し続けると、これから入るお金と誤解するため当月以降だけ。
+    const thisMonth = currentMonthValue()
+    const oneTimeBilling = activeItems
+      .filter((it) => it.one_time && it.contract_start && it.contract_start.slice(0, 7) >= thisMonth)
+      .reduce((sum, it) => sum + it.billing_amount, 0)
+    const totalVideoCount = clientVideoCount(cl)
+    return (
+      <div key={cl.id} className="rounded-lg border bg-card">
+        <div className="flex flex-wrap items-center gap-3 px-4 py-3 border-b">
+          <span className="font-medium flex-1 min-w-[8rem]">{cl.name}</span>
+          {totalVideoCount > 0 && (
+            <span className="text-xs bg-secondary text-muted-foreground px-2 py-0.5 rounded">月{totalVideoCount}本</span>
+          )}
+          {monthlyBilling > 0 && (
+            <span className="text-sm text-muted-foreground">月額 ¥{monthlyBilling.toLocaleString()}</span>
+          )}
+          {oneTimeBilling > 0 && (
+            <span className="text-sm text-muted-foreground">初期費用 ¥{oneTimeBilling.toLocaleString()}</span>
+          )}
+          <button onClick={() => setEditClient(cl)} className={`text-xs text-info hover:underline ${TAP_TEXT_LINK}`}>編集</button>
+          <button onClick={() => setDeleteTarget(cl)} className={`text-xs text-danger hover:underline ${TAP_TEXT_LINK}`}>削除</button>
+          {(billingSummary || paymentLeft) && (
+            <span className="flex basis-full flex-wrap gap-x-3 text-sm text-muted-foreground">
+              {billingSummary && (
+                <span><PeriodSummaryText prefix="請求" summary={billingSummary} /></span>
+              )}
+              {paymentLeft && <span className="font-medium text-danger">支払いが残っています</span>}
+            </span>
+          )}
+        </div>
+        {/* 請求内訳の一覧（金額・契約期間・停止中を一目で確認） */}
+        {items.length > 0 && (
+          <div className="px-4 py-2 border-b bg-secondary/50">
+            <div className="mb-1 text-xs font-medium text-muted-foreground">請求内訳</div>
+            <div className="space-y-1">
+              {items.map((it) => (
+                <div key={it.id} className="flex flex-wrap items-center gap-2 text-sm">
+                  <span className={`flex-1 min-w-[6rem] ${!it.active ? 'text-muted-foreground line-through' : ''}`}>
+                    {it.label || '（内訳名なし）'}
+                  </span>
+                  <span className={!it.active ? 'text-muted-foreground' : 'text-muted-foreground'}>
+                    {it.billing_amount > 0 ? `¥${it.billing_amount.toLocaleString()}` : '—'}
+                  </span>
+                  {!it.one_time && it.monthly_video_count > 0 && (
+                    <span className="text-xs text-muted-foreground">月{it.monthly_video_count}本</span>
+                  )}
+                  {it.one_time && (
+                    <span className="text-xs text-muted-foreground">
+                      初回のみ{it.contract_start ? `・${formatBillingMonth(it.contract_start)}` : ''}
+                    </span>
+                  )}
+                  {!it.one_time && (
+                    <span className="text-xs text-muted-foreground">
+                      <PeriodText period={contractPeriod(it.contract_start, it.contract_months, today)} unit="ヶ月" active={it.active} />
+                    </span>
+                  )}
+                  {!it.active && <span className="text-xs text-muted-foreground">（停止中）</span>}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+        <div className="px-4 py-2">
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-xs text-muted-foreground font-medium">アサイン</span>
+            <button onClick={() => setAddAssignOpen(cl.id)} className={`text-xs text-info hover:underline ${TAP_TEXT_LINK}`}>
+              + アサインを追加
+            </button>
+          </div>
+          {myAssignments.length === 0 ? (
+            <p className="text-xs text-muted-foreground py-1">なし</p>
+          ) : (
+            <div className="space-y-1">
+              {myAssignments.map((a) => {
+                // 編集者のフル納品額 = 委託者の単価 × このクライアントの月本数（表示時に計算）。
+                const assignContractor = contractors.find((c) => c.id === a.contractor_id)
+                const unitPrice = assignContractor?.contractor_type === 'video_editor' ? assignContractor.unit_price : 0
+                const fullDelivery =
+                  unitPrice > 0 && totalVideoCount > 0 ? unitPrice * totalVideoCount : null
+                return (
+                  <div key={a.id} className="flex flex-wrap items-center gap-2 text-sm">
+                    <span className={`flex-1 min-w-[10rem] ${!a.active ? 'text-muted-foreground line-through' : ''}`}>
+                      {a.contractors?.name} — {a.role_name}
+                      {a.contractor_payout_amount > 0 && ` ¥${a.contractor_payout_amount.toLocaleString()}`}
+                      {fullDelivery !== null && (
+                        <span className="text-xs text-muted-foreground">
+                          {' '}フル納品 ¥{fullDelivery.toLocaleString()}（¥{unitPrice.toLocaleString()}×{totalVideoCount}本）
+                        </span>
+                      )}
+                    </span>
+                    <button onClick={() => setEditAssign(a)} className={`text-xs text-info hover:underline ${TAP_TEXT_LINK}`}>編集</button>
+                    {a.active ? (
+                      <button onClick={() => setDeleteAssignTarget({ id: a.id, label: `${a.contractors?.name ?? ''} — ${a.role_name}` })} className={`text-xs text-danger hover:underline ${TAP_TEXT_LINK}`}>削除</button>
+                    ) : (
+                      <button onClick={() => setReactivateTarget({ id: a.id, label: `${a.contractors?.name ?? ''} — ${a.role_name}` })} className={`text-xs text-info hover:underline ${TAP_TEXT_LINK}`}>再有効化</button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div className="space-y-6">
       <div className="flex justify-end">
@@ -1585,116 +1714,29 @@ function ClientTab({ clients, contractors, assignments, onRefresh, onError }: {
       {clients.length === 0 ? (
         <p className="text-sm text-muted-foreground">クライアントが登録されていません</p>
       ) : (
-        clients.map((cl) => {
-          const myAssignments = assignments.filter((a) => a.client_id === cl.id)
-          const items = cl.billing_items ?? []
-          const activeItems = items.filter((it) => it.active)
-          // 毎月入ってくる額（月額）と1回だけの額（初期費用）は性質が違うので分けて出す。
-          const monthlyBilling = activeItems.filter((it) => !it.one_time).reduce((sum, it) => sum + it.billing_amount, 0)
-          // 請求済み（請求月が過去）の初期費用を出し続けると、これから入るお金と誤解するため当月以降だけ。
-          const thisMonth = currentMonthValue()
-          const oneTimeBilling = activeItems
-            .filter((it) => it.one_time && it.contract_start && it.contract_start.slice(0, 7) >= thisMonth)
-            .reduce((sum, it) => sum + it.billing_amount, 0)
-          const totalVideoCount = clientVideoCount(cl)
-          const today = currentYearMonth()
-          const billingSummary = summarizeContractPeriods(clientBillingPeriods(cl, today), today)
-          return (
-            <div key={cl.id} className="rounded-lg border bg-card">
-              <div className="flex flex-wrap items-center gap-3 px-4 py-3 border-b">
-                <span className="font-medium flex-1 min-w-[8rem]">{cl.name}</span>
-                {totalVideoCount > 0 && (
-                  <span className="text-xs bg-secondary text-muted-foreground px-2 py-0.5 rounded">月{totalVideoCount}本</span>
+        <>
+          {endedRows.length > 0 && (
+            <div className="space-y-3">
+              <button
+                type="button"
+                aria-expanded={endedOpen}
+                onClick={() => setEndedOpen((v) => !v)}
+                className="flex min-h-11 w-full flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border bg-secondary px-4 py-2 text-left"
+              >
+                <span className="flex items-center gap-1 text-sm font-medium">
+                  <ChevronRight size={16} className={`shrink-0 transition-transform ${endedOpen ? 'rotate-90' : ''}`} />
+                  終了したクライアント（{endedRows.length}社）
+                </span>
+                {paymentLeftCount > 0 && (
+                  <span className="text-xs font-medium text-danger">支払いが残っている会社 {paymentLeftCount}社</span>
                 )}
-                {monthlyBilling > 0 && (
-                  <span className="text-sm text-muted-foreground">月額 ¥{monthlyBilling.toLocaleString()}</span>
-                )}
-                {oneTimeBilling > 0 && (
-                  <span className="text-sm text-muted-foreground">初期費用 ¥{oneTimeBilling.toLocaleString()}</span>
-                )}
-                <button onClick={() => setEditClient(cl)} className={`text-xs text-info hover:underline ${TAP_TEXT_LINK}`}>編集</button>
-                <button onClick={() => setDeleteTarget(cl)} className={`text-xs text-danger hover:underline ${TAP_TEXT_LINK}`}>削除</button>
-                {billingSummary && (
-                  <span className="basis-full text-sm text-muted-foreground">
-                    <PeriodSummaryText prefix="請求" summary={billingSummary} />
-                  </span>
-                )}
-              </div>
-              {/* 請求内訳の一覧（金額・契約期間・停止中を一目で確認） */}
-              {items.length > 0 && (
-                <div className="px-4 py-2 border-b bg-secondary/50">
-                  <div className="mb-1 text-xs font-medium text-muted-foreground">請求内訳</div>
-                  <div className="space-y-1">
-                    {items.map((it) => (
-                      <div key={it.id} className="flex flex-wrap items-center gap-2 text-sm">
-                        <span className={`flex-1 min-w-[6rem] ${!it.active ? 'text-muted-foreground line-through' : ''}`}>
-                          {it.label || '（内訳名なし）'}
-                        </span>
-                        <span className={!it.active ? 'text-muted-foreground' : 'text-muted-foreground'}>
-                          {it.billing_amount > 0 ? `¥${it.billing_amount.toLocaleString()}` : '—'}
-                        </span>
-                        {!it.one_time && it.monthly_video_count > 0 && (
-                          <span className="text-xs text-muted-foreground">月{it.monthly_video_count}本</span>
-                        )}
-                        {it.one_time && (
-                          <span className="text-xs text-muted-foreground">
-                            初回のみ{it.contract_start ? `・${formatBillingMonth(it.contract_start)}` : ''}
-                          </span>
-                        )}
-                        {!it.one_time && (
-                          <span className="text-xs text-muted-foreground">
-                            <PeriodText period={contractPeriod(it.contract_start, it.contract_months, today)} unit="ヶ月" active={it.active} />
-                          </span>
-                        )}
-                        {!it.active && <span className="text-xs text-muted-foreground">（停止中）</span>}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-              <div className="px-4 py-2">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs text-muted-foreground font-medium">アサイン</span>
-                  <button onClick={() => setAddAssignOpen(cl.id)} className={`text-xs text-info hover:underline ${TAP_TEXT_LINK}`}>
-                    + アサインを追加
-                  </button>
-                </div>
-                {myAssignments.length === 0 ? (
-                  <p className="text-xs text-muted-foreground py-1">なし</p>
-                ) : (
-                  <div className="space-y-1">
-                    {myAssignments.map((a) => {
-                      // 編集者のフル納品額 = 委託者の単価 × このクライアントの月本数（表示時に計算）。
-                      const assignContractor = contractors.find((c) => c.id === a.contractor_id)
-                      const unitPrice = assignContractor?.contractor_type === 'video_editor' ? assignContractor.unit_price : 0
-                      const fullDelivery =
-                        unitPrice > 0 && totalVideoCount > 0 ? unitPrice * totalVideoCount : null
-                      return (
-                        <div key={a.id} className="flex flex-wrap items-center gap-2 text-sm">
-                          <span className={`flex-1 min-w-[10rem] ${!a.active ? 'text-muted-foreground line-through' : ''}`}>
-                            {a.contractors?.name} — {a.role_name}
-                            {a.contractor_payout_amount > 0 && ` ¥${a.contractor_payout_amount.toLocaleString()}`}
-                            {fullDelivery !== null && (
-                              <span className="text-xs text-muted-foreground">
-                                {' '}フル納品 ¥{fullDelivery.toLocaleString()}（¥{unitPrice.toLocaleString()}×{totalVideoCount}本）
-                              </span>
-                            )}
-                          </span>
-                          <button onClick={() => setEditAssign(a)} className={`text-xs text-info hover:underline ${TAP_TEXT_LINK}`}>編集</button>
-                          {a.active ? (
-                            <button onClick={() => setDeleteAssignTarget({ id: a.id, label: `${a.contractors?.name ?? ''} — ${a.role_name}` })} className={`text-xs text-danger hover:underline ${TAP_TEXT_LINK}`}>削除</button>
-                          ) : (
-                            <button onClick={() => setReactivateTarget({ id: a.id, label: `${a.contractors?.name ?? ''} — ${a.role_name}` })} className={`text-xs text-info hover:underline ${TAP_TEXT_LINK}`}>再有効化</button>
-                          )}
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
-              </div>
+              </button>
+              {/* 左の線は、開いたときにどこまでが終了分かを示す。 */}
+              {endedOpen && <div className="space-y-6 border-l-2 pl-3">{endedRows.map(renderClientCard)}</div>}
             </div>
-          )
-        })
+          )}
+          {currentRows.map(renderClientCard)}
+        </>
       )}
 
       <ClientFormDialog
