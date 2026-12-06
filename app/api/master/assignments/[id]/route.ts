@@ -1,10 +1,10 @@
 import { serverError } from '@/lib/api-error'
 import { NextRequest } from 'next/server'
 import { db } from '@/lib/db'
-import { assignments, expenses, monthlyRecords } from '@/lib/schema'
-import { and, eq, inArray, isNull, notExists, or, sql } from 'drizzle-orm'
+import { assignments, monthlyRecords } from '@/lib/schema'
+import { and, eq, inArray, sql } from 'drizzle-orm'
 import { nowJST } from '@/lib/dates'
-import { generateMonthlyRecords, isPaymentActiveForMonth } from '@/lib/monthly-records'
+import { generateMonthlyRecords, isPaymentActiveForMonth, untouchedPayoutRecordCondition } from '@/lib/monthly-records'
 
 // 更新後の支払期間の外になった月次レコードを削除する。
 // 消していいのは「生成されたまま、まだ誰も何も触っていない今月以降の行」だけ。
@@ -33,33 +33,8 @@ async function cleanupOutOfPeriodRecords(assignmentId: string, today: Date) {
       and(
         eq(monthlyRecords.assignment_id, assignmentId),
         sql`${monthlyRecords.year} * 12 + ${monthlyRecords.month} >= ${currentIndex}`,
-        isNull(monthlyRecords.actual_payout_amount),
-        isNull(monthlyRecords.delivered_video_count),
-        isNull(monthlyRecords.invoice_received_at),
-        isNull(monthlyRecords.payment_reserved_at),
-        isNull(monthlyRecords.contractor_paid_at),
-        // 残りの月をまとめた行は人が操作して作った行なので、期間が変わっても消さない。
-        eq(monthlyRecords.months_covered, 1),
-        // payout_amount_snapshot は生成時にマスタの契約額が入るため NULL 判定ができない。
-        // 「生成時のまま＝マスタの契約額と一致」だけを未編集とみなし、手で直された行は残す。
-        or(
-          isNull(monthlyRecords.payout_amount_snapshot),
-          eq(monthlyRecords.payout_amount_snapshot, assignment.contractor_payout_amount)
-        ),
-        // 経費（expenses）は月次レコードではなくアサイン＋年月に紐づくため、
-        // 月次レコードだけ消すと経費が宙に浮く。経費が付いている月は「触られている扱い」で残す。
-        notExists(
-          db
-            .select({ id: expenses.id })
-            .from(expenses)
-            .where(
-              and(
-                eq(expenses.assignment_id, monthlyRecords.assignment_id),
-                eq(expenses.year, monthlyRecords.year),
-                eq(expenses.month, monthlyRecords.month)
-              )
-            )
-        )
+        // 手つかずの判定は請求書チェックの「終了」と共通（lib/monthly-records）。
+        untouchedPayoutRecordCondition(assignment.contractor_payout_amount)
       )
     )
 

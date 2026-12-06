@@ -1,6 +1,6 @@
 import { db } from './db'
-import { assignments, clientBillingItems, monthlyRecords, monthlyClientRecords, monthlyGlobalTasks, payrollRecipients, monthlyPayrollRecords, payrollRecurringReimbursements, payrollReimbursementItems } from './schema'
-import { and, eq, gt, inArray, isNotNull, or } from 'drizzle-orm'
+import { assignments, clientBillingItems, expenses, monthlyRecords, monthlyClientRecords, monthlyGlobalTasks, payrollRecipients, monthlyPayrollRecords, payrollRecurringReimbursements, payrollReimbursementItems } from './schema'
+import { and, eq, gt, inArray, isNotNull, isNull, notExists, or } from 'drizzle-orm'
 import { isCoveredByLump } from './lump-sum'
 
 // クライアント請求の「自分の月以外の月をまかなう行（まとめ行・先取り行）」を選ぶ SQL 条件。
@@ -11,6 +11,43 @@ export const clientLumpRowCondition = or(
   gt(monthlyClientRecords.months_covered, 1),
   isNotNull(monthlyClientRecords.covers_from),
 )
+
+// 委託者支払いの月次行が「生成されたまま、まだ誰も何も触っていない」ことを表す SQL 条件。
+// 支払期間の外になった行の掃除（app/api/master/assignments/[id]）と、請求書チェックの「終了」
+// （app/api/checklist/records/[id]/end）で消してよい行を同じ基準で選ぶため、ここ1か所に置く
+// （片方だけ直すと、記録の付いた行を消してしまう側が出る）。
+// masterAmount はそのアサインの今の契約額（生成時に控え（payout_amount_snapshot）へ入る額）。
+export function untouchedPayoutRecordCondition(masterAmount: number) {
+  return and(
+    isNull(monthlyRecords.actual_payout_amount),
+    isNull(monthlyRecords.delivered_video_count),
+    isNull(monthlyRecords.invoice_received_at),
+    isNull(monthlyRecords.payment_reserved_at),
+    isNull(monthlyRecords.contractor_paid_at),
+    // 残りの月をまとめた行は人が操作して作った行なので、手つかずとはみなさない。
+    eq(monthlyRecords.months_covered, 1),
+    // payout_amount_snapshot は生成時にマスタの契約額が入るため NULL 判定ができない。
+    // 「生成時のまま＝マスタの契約額と一致」だけを未編集とみなし、手で直された行は残す。
+    or(
+      isNull(monthlyRecords.payout_amount_snapshot),
+      eq(monthlyRecords.payout_amount_snapshot, masterAmount)
+    ),
+    // 経費（expenses）は月次レコードではなくアサイン＋年月に紐づくため、
+    // 月次レコードだけ消すと経費が宙に浮く。経費が付いている月は「触られている扱い」で残す。
+    notExists(
+      db
+        .select({ id: expenses.id })
+        .from(expenses)
+        .where(
+          and(
+            eq(expenses.assignment_id, monthlyRecords.assignment_id),
+            eq(expenses.year, monthlyRecords.year),
+            eq(expenses.month, monthlyRecords.month)
+          )
+        )
+    )
+  )
+}
 
 // 支払期間（開始月・回数）から、その (year, month) が支払い対象かを判定する。
 // 生成側と、期間外になった月次レコードの掃除側（app/api/master/assignments/[id]）で

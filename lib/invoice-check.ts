@@ -261,10 +261,12 @@ async function computeExpectedPayout(
     // 明細の「19/24」（支払回数）の検証に使う支払期間。どの行でも同じ値を渡すのでまとめて作る。
     // nmAsDate はそのクライアントの「N/M」の読み方。クライアントが引けない行は
     // 回数として読む従来どおりの扱い（false）にする。
+    // monthsCovered は残りをまとめた行で何か月分を払うか（まとめた月は請求書の回数がその分進んで書かれる）。
     const payment = {
       paymentStartMonth: assignment.payment_start_month,
       paymentCount: assignment.payment_count,
       nmAsDate: client?.nm_as_date ?? false,
+      monthsCovered: record.months_covered,
     }
 
     if (!isVideoEditor) {

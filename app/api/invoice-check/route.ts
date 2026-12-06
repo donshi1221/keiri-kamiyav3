@@ -4,7 +4,8 @@ import { assignments, clients, contractors, invoiceReplies, invoiceUploads, mont
 import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm'
 import { payoutMonthOf } from '@/lib/invoice-check'
 import { clientMatchNames } from '@/lib/invoice-match'
-import { monthIndex } from '@/lib/lump-sum'
+import { monthIndex, payoutLumpBlockReason, remainingMonths } from '@/lib/lump-sum'
+import { payoutEndBlockReason } from '@/lib/payout-end'
 import type { InvoiceDeliverySheetLink, InvoiceExpenseAssignment, InvoiceReplyInfo, InvoiceSkippableRecord } from '@/lib/ui-types'
 
 // 受け付けた請求書の一覧。
@@ -161,6 +162,8 @@ async function withExpenseTargets<
 // （ここで月をずらし直すと照合とズレる）。理由の判定順と条件は skip API が断る条件
 // （支払い済み → 振込予約済み → まとめ行）と揃えてあり、押してから断られるボタンを出さないようにしている。
 // 理由ごと返すのは、できない行でボタンが黙って消えると利用者が理由を探すしかなくなるため。
+// 同じ考え方で「終了」できない理由（endBlockReason。判定は end API と同じ lib/payout-end）と、
+// 金額ずれの行に出す「◯か月分まとめる」の材料（lumpRemaining / lumpBlockReason。lump API と同じ lib/lump-sum）も付ける。
 // 他の付加情報と同じく、行ごとに引かずまとめて1回で引いて配る。
 async function withSkippableRecords<
   T extends { contractor_id: string | null; payout_year: number | null; payout_month: number | null },
@@ -178,6 +181,7 @@ async function withSkippableRecords<
       id: monthlyRecords.id,
       year: monthlyRecords.year,
       month: monthlyRecords.month,
+      assignment_id: monthlyRecords.assignment_id,
       contractor_id: assignments.contractor_id,
       contractor_type: contractors.contractor_type,
       clientName: clients.name,
@@ -186,7 +190,10 @@ async function withSkippableRecords<
       masterAmount: assignments.contractor_payout_amount,
       paidAt: monthlyRecords.contractor_paid_at,
       reservedAt: monthlyRecords.payment_reserved_at,
+      skippedAt: monthlyRecords.skipped_at,
       monthsCovered: monthlyRecords.months_covered,
+      paymentStartMonth: assignments.payment_start_month,
+      paymentCount: assignments.payment_count,
     })
     .from(monthlyRecords)
     .innerJoin(assignments, eq(monthlyRecords.assignment_id, assignments.id))
@@ -201,14 +208,46 @@ async function withSkippableRecords<
       )
     )
 
+  // 継続契約（支払開始月が無い）の「終了」は、そのアサインの最も古い行の月を開始月の代わりにする
+  // （lib/payout-end の payoutEndPlan）。行ごとに引かず、アサインごとの最古の月をまとめて1回で引く。
+  const assignmentIds = [...new Set(records.map((rec) => rec.assignment_id))]
+  const firstRows = assignmentIds.length === 0 ? [] : await db
+    .select({
+      assignment_id: monthlyRecords.assignment_id,
+      first: sql<number>`min(${monthlyRecords.year} * 12 + ${monthlyRecords.month})`,
+    })
+    .from(monthlyRecords)
+    .where(inArray(monthlyRecords.assignment_id, assignmentIds))
+    .groupBy(monthlyRecords.assignment_id)
+  // 集計値は文字列で返ることがあるため数に直す。
+  const firstIndexOf = new Map(firstRows.map((f) => [f.assignment_id, Number(f.first)]))
+
   const byTarget = new Map<string, InvoiceSkippableRecord[]>()
   for (const rec of records) {
+    // lump-sum / payout-end の判定関数が読む形（月次行・アサインの列名）に合わせる。
+    const row = {
+      year: rec.year,
+      month: rec.month,
+      contractor_paid_at: rec.paidAt,
+      payment_reserved_at: rec.reservedAt,
+      skipped_at: rec.skippedAt,
+      months_covered: rec.monthsCovered,
+    }
+    const assignment = { payment_start_month: rec.paymentStartMonth, payment_count: rec.paymentCount }
     const entry: InvoiceSkippableRecord = {
       id: rec.id,
       clientName: rec.clientName,
       // 予定額の出し方は照合本体（lib/invoice-check の computeExpectedPayout）と同じ。
       amount: rec.contractor_type === 'video_editor' ? rec.actual : (rec.snapshot ?? rec.masterAmount),
       blockReason: rec.paidAt ? 'paid' : rec.reservedAt ? 'reserved' : rec.monthsCovered > 1 ? 'lump' : null,
+      endBlockReason: payoutEndBlockReason(
+        row,
+        rec.contractor_type,
+        rec.paymentStartMonth,
+        firstIndexOf.get(rec.assignment_id) ?? null,
+      ),
+      lumpRemaining: remainingMonths(row, rec.paymentStartMonth, rec.paymentCount),
+      lumpBlockReason: payoutLumpBlockReason(row, assignment, rec.contractor_type),
     }
     const key = keyOf(rec.contractor_id, rec.year, rec.month)
     const list = byTarget.get(key)

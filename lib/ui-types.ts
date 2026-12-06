@@ -241,6 +241,8 @@ export type InvoiceExtraAction =
 // どちらかが未設定の行は「継続」（回数の定めなし）＝突き合わせる相手が無いので null になる。
 // nmAsDate はそのクライアントの「N/M」の読み方（clients.nm_as_date）。回数として読むか
 // 日付として読むかは明細を当てたクライアントが決まらないと判断できないため、内訳の行に持たせる。
+// monthsCovered はその月次行で何か月分を払うか（monthly_records.months_covered。2以上＝残りをまとめた行）。
+// まとめた月は請求書の回数が複数か月ぶん進んで書かれるため、回数の確認で許容する幅に使う。
 export interface InvoicePayoutBreakdownRow {
   // この内訳のもとになった月次レコード。手動OKの割り当て案で、内訳の行と
   // 「金額を入れる先の月次レコード」を対応づけるために持たせる。
@@ -252,6 +254,7 @@ export interface InvoicePayoutBreakdownRow {
   paymentStartMonth: string | null
   paymentCount: number | null
   nmAsDate: boolean
+  monthsCovered: number
 }
 
 // 手動OKの割り当て案（GET /api/invoice-check/[id]/approve）の1行。金額を入れる先の月次レコード1件に
@@ -307,12 +310,25 @@ export interface InvoiceExpenseAssignment {
 // amount は確認ダイアログに出す予定額。納品チェック未反映の編集者の行は金額が決まっていないので null。
 // blockReason はスキップできない理由（null ならスキップできる）。判定は skip API が断る条件と同じで、
 // paid=支払い済み／reserved=振込予約済み／lump=残りをまとめた行。文言は画面側で持つ。
+// endBlockReason は「終了」（その月の前月の支払いで契約を終える）ができない理由（null ならできる）。
+// 判定は end API と同じ lib/payout-end の payoutEndBlockReason。
+// lumpRemaining / lumpBlockReason は金額ずれのNG行に出す「◯か月分まとめる」の材料。
+// lumpRemaining は行の月から支払期間の最後の月までの月数（lib/lump-sum の remainingMonths。継続契約などは null）、
+// lumpBlockReason はまとめられない理由の文言（lib/lump-sum の payoutLumpBlockReason そのまま。null ならまとめられる）。
 export interface InvoiceSkippableRecord {
   id: string
   clientName: string
   amount: number | null
   blockReason: 'paid' | 'reserved' | 'lump' | null
+  endBlockReason: PayoutEndBlockReason | null
+  lumpRemaining: number | null
+  lumpBlockReason: string | null
 }
+
+// 委託者への支払いを「終了」にできない理由（lib/payout-end）。
+// paid=支払い済み／reserved=振込予約済み／lump=残りをまとめた行／editor=委託者が編集者（マスタで停止にしてもらう）／
+// no_history=この月より前の支払いが無く、終わりの月を決められない。
+export type PayoutEndBlockReason = 'paid' | 'reserved' | 'lump' | 'editor' | 'no_history'
 
 // 一覧APIが返す1行。PDF本体（file_data）は重いので一覧には載せず、
 // 表示が必要なときだけ /api/invoice-check/[id]/pdf から取り出す。
@@ -506,7 +522,7 @@ export interface InvoiceDeliveryPayoutApply {
 // 支払回数の確認に使う、明細を当てた先の情報（内訳の行・編集者の記録行のどちらからでも渡せる形）。
 export type InvoicePaymentTarget = Pick<
   InvoicePayoutBreakdownRow,
-  'clientName' | 'paymentStartMonth' | 'paymentCount' | 'nmAsDate'
+  'clientName' | 'paymentStartMonth' | 'paymentCount' | 'nmAsDate' | 'monthsCovered'
 >
 
 // 編集者の記録行（支払月の月次レコード1件＝アサイン1件。スキップした行は含めない）。

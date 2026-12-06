@@ -17,7 +17,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import { FormDialog } from '@/app/components/form-dialog'
 import { cn } from '@/lib/utils'
-import { TZ } from '@/lib/dates'
+import { TZ, addMonthsOf } from '@/lib/dates'
 import {
   formatInvoiceNote,
   hasInvoiceNoteMark,
@@ -49,6 +49,7 @@ import type {
   InvoiceReplyAction,
   InvoiceReplyInfo,
   InvoiceSkippableRecord,
+  PayoutEndBlockReason,
 } from '@/lib/ui-types'
 
 const STATUS_LABEL: Record<InvoiceCheckRow['status'], string> = {
@@ -96,8 +97,11 @@ const NOTE_CLASS: Record<InvoiceNoteMark, string> = {
   assignLink: 'text-muted-foreground',
 }
 
-// NG行の右端に出す「今月はスキップ」の口。押せるときはボタン、できないときは理由の1行を出す。
-type SkipSlot = { kind: 'button'; onSkip: () => void } | { kind: 'reason'; text: string }
+// NG行の右端に出す操作の口（今月はスキップ・終了・◯か月分まとめる）。押せる操作はボタンで並べ、
+// 押せない操作は理由の1行で出す（押してから断られるボタンを出さないため。スキップは押せるが終了は押せない、
+// のような組み合わせもそのまま出せるよう、ボタンと理由を別々に持つ）。
+type LineActionButton = { label: string; onClick: () => void }
+type LineActions = { buttons: LineActionButton[]; reasons: string[] }
 
 // 注意（[注意]）は「自動では判断できないので人が見てください」という案内。人が見終わったら
 // 消し込めるようにする。確認済みの印はサーバー側（invoice_uploads.confirmed_cautions）に貯め、
@@ -105,11 +109,11 @@ type SkipSlot = { kind: 'button'; onSkip: () => void } | { kind: 'reason'; text:
 // 判定理由に「|key=…」のような機械用の文字列を埋め込む方式は、そのまま人の目に触れるうえ
 // 文言を1文字変えるとキーが壊れるため採らない。本文の先頭が必ず明細ラベルの原文になっている
 // という約束だけを守れば、サーバーと画面が同じキーを作れる。
-function NoteLine({ line, onConfirmCaution, busy, skipSlot, assignLink }: {
+function NoteLine({ line, onConfirmCaution, busy, actions, assignLink }: {
   line: InvoiceNoteLine
   onConfirmCaution: (key: string, confirmed: boolean) => void
   busy: boolean
-  skipSlot?: SkipSlot | null
+  actions?: LineActions | null
   // 「担当を追加」の行き先（担当外の取引先の明細の保留・注意の行に付く）。確認済みにして消す性質のものでは
   // ない（担当を足して直す）ので「確認済みにする」は出さず、マスタのアサイン追加を開くボタンだけを出す。
   assignLink?: InvoiceAssignLink | null
@@ -128,28 +132,33 @@ function NoteLine({ line, onConfirmCaution, busy, skipSlot, assignLink }: {
           ? { kind: 'revert', key }
           : null
 
-  // 「今月はスキップ」の口（ボタンか、できない理由）が付くのは「見当たりません」のNG行だけ。
+  // 操作の口（ボタンか、できない理由）が付くのは「見当たりません」と金額ずれのNG行だけ。
   // 注意行と同じく、背景は外側の箱に移して、右端のボタンまで同じ枠に収める。
-  if (skipSlot) {
+  if (actions) {
     return (
       <div className="rounded bg-danger-subtle pr-1">
         <div className="flex flex-wrap items-start justify-between gap-x-2">
           <p className="min-w-0 flex-1 basis-40 px-2 py-1 text-xs leading-relaxed font-medium text-danger">{line.text}</p>
-          {skipSlot.kind === 'button' && (
-            <button
-              type="button"
-              onClick={skipSlot.onSkip}
-              disabled={busy}
-              // スマホでのタップ領域を44px確保する（PCは従来の行高のまま）。
-              className="flex min-h-11 shrink-0 items-center rounded border border-danger/40 bg-card px-2 text-xs font-medium whitespace-nowrap text-danger hover:bg-secondary disabled:opacity-40 md:min-h-7"
-            >
-              今月はスキップ
-            </button>
+          {actions.buttons.length > 0 && (
+            <div className="flex shrink-0 flex-wrap justify-end gap-1">
+              {actions.buttons.map((button) => (
+                <button
+                  key={button.label}
+                  type="button"
+                  onClick={button.onClick}
+                  disabled={busy}
+                  // スマホでのタップ領域を44px確保する（PCは従来の行高のまま）。
+                  className="flex min-h-11 shrink-0 items-center rounded border border-danger/40 bg-card px-2 text-xs font-medium whitespace-nowrap text-danger hover:bg-secondary disabled:opacity-40 md:min-h-7"
+                >
+                  {button.label}
+                </button>
+              ))}
+            </div>
           )}
         </div>
-        {skipSlot.kind === 'reason' && (
-          <p className="px-2 pb-1 text-[11px] leading-relaxed text-muted-foreground">{skipSlot.text}</p>
-        )}
+        {actions.reasons.map((reason) => (
+          <p key={reason} className="px-2 pb-1 text-[11px] leading-relaxed text-muted-foreground">{reason}</p>
+        ))}
       </div>
     )
   }
@@ -303,13 +312,13 @@ function CautionGroup({ items, onConfirmCaution, busy }: {
 // 判定理由は観点ごとに1行。全行を並べるとOK行がノイズになりNGが埋もれるため、
 // 既定ではNG・保留（と受領・修正の記録、印なしの過去データ）だけを出し、OK行は開いたときだけ見せる。
 // 注意（caution）行だけは複数件並ぶと冗長なので、他の行とは別にまとめて1つの枠に集約する。
-function CheckNotes({ notes, onConfirmCaution, busy, skipSlotOf }: {
+function CheckNotes({ notes, onConfirmCaution, busy, actionsOf }: {
   notes: string | null
   onConfirmCaution: (key: string, confirmed: boolean) => void
   busy: boolean
-  // NG行ごとに「今月はスキップ」の口を引く。NG行は既定表示（primary）にしか出ない
+  // NG行ごとに操作の口（今月はスキップ・終了・まとめる）を引く。NG行は既定表示（primary）にしか出ない
   // （details は OK 行だけ）ので、口を付けるのはここ1か所でよい。
-  skipSlotOf: (line: InvoiceNoteLine) => SkipSlot | null
+  actionsOf: (line: InvoiceNoteLine) => LineActions | null
 }) {
   const [open, setOpen] = useState(false)
   const lines = useMemo(() => parseInvoiceNotes(notes), [notes])
@@ -356,7 +365,7 @@ function CheckNotes({ notes, onConfirmCaution, busy, skipSlotOf }: {
           line={line}
           onConfirmCaution={onConfirmCaution}
           busy={busy}
-          skipSlot={skipSlotOf(line)}
+          actions={actionsOf(line)}
           assignLink={assignLinkOf.get(line)}
         />
       ))}
@@ -494,6 +503,12 @@ function UsageNotes() {
             その月はそのクライアント分を支払わないと決まっているときに押すと、支払予定と支払回数から外して
             自動で再チェックまで行います（支払い前ならダッシュボードから取り消せます）。
             振込予約済み・支払い済み・まとめ済みなどでスキップできないときは、ボタンの代わりに理由が出ます。
+            同じ行の「終了」は、契約が終わって今後も支払わないときに押すと、その月の前月の支払いで終わるように
+            マスタのアサインの支払回数を縮めます（以降の月の行は作られず、クライアントへの請求は変わりません）。
+          </li>
+          <li>
+            「◯◯　請求 ¥X　予定 ¥Y」の金額ずれのNG行で、請求額が予定のちょうど2倍・3倍…（支払期間の残りの範囲内）のときは
+            「◯か月分まとめる」ボタンが出ます。押すとその月の支払いを複数か月分まとめて請求額にし、再チェックまで行います。
           </li>
           <li>
             判定がOKになった請求書は、対象月の「請求書受領」チェックが自動で付き、
@@ -712,14 +727,18 @@ function canRegisterExpense(r: InvoiceCheckRow): boolean {
   )
 }
 
-// ─── 今月はスキップ ─────────────────────────────────────────────
-// 「予定はあるのに請求書に載っていない」NGのうち、その月は払わないのが正しいものを、
-// ダッシュボードへ移動せずこの場で片付けるための口。
+// ─── 今月はスキップ・終了・まとめる ─────────────────────────────────
+// 「予定はあるのに請求書に載っていない」NGのうち、その月は払わない（スキップ）・契約が終わった（終了）ものと、
+// 「請求額が予定の何倍か」の金額ずれのうち、複数か月分をまとめて払うのが正しいもの（まとめる）を、
+// ダッシュボードやマスタへ移動せずこの場で片付けるための口。
 
 // 照合本体（lib/invoice-check の compareInvoiceItems）が出す「◯◯: 予定 ¥X が請求書に見当たりません」の
 // 前後の決まり文句。立替経費の同じ形の行は、クライアント名の完全一致で引く時点で当たらない。
 const CLIENT_MISSING_AFTER_NAME = ': 予定 '
 const CLIENT_MISSING_SUFFIX = 'が請求書に見当たりません'
+// 照合本体（lib/invoice-judge の formatMismatchNote）が出す金額ずれ「◯◯　請求 ¥130,000　予定 ¥65,000（…相違）」の、
+// クライアント名の直後の決まり文句（区切りは全角スペース）。本数ずれの行（「請求 3本」）はここで当たらない。
+const AMOUNT_MISMATCH_AFTER_NAME = '　請求 ¥'
 
 // スキップできない理由の文言。コードは API（app/api/invoice-check）が skip API の断る条件と同じ順で付ける。
 const SKIP_BLOCK_MESSAGE: Record<NonNullable<InvoiceSkippableRecord['blockReason']>, string> = {
@@ -727,26 +746,76 @@ const SKIP_BLOCK_MESSAGE: Record<NonNullable<InvoiceSkippableRecord['blockReason
   reserved: '振込予約済みです。ダッシュボードで支払い予約のチェックを外すとスキップできます',
   lump: '残りをまとめた行です。先にまとめを取り消してください',
 }
-const SKIP_MULTIPLE_MESSAGE = '同じクライアントの行が複数あります。ダッシュボードから行を選んでスキップしてください'
+// 終了できない理由の文言。コードは API（app/api/invoice-check）が end API と同じ判定（lib/payout-end）で付ける。
+const END_BLOCK_MESSAGE: Record<PayoutEndBlockReason, string> = {
+  paid: '支払い済みのため終了にできません',
+  reserved: '振込予約済みです。ダッシュボードで支払い予約のチェックを外すと終了にできます',
+  lump: '残りをまとめた行です。先にまとめを取り消すと終了にできます',
+  editor: '編集者のアサインは終了にできません。マスタで停止にしてください',
+  no_history: 'この月より前の支払いが無いため終了にできません。マスタで停止にしてください',
+}
+// スキップと終了が同じ理由（支払い済みなど）で押せないときは、同じ内容の2行を並べず1行にまとめる。
+const SKIP_AND_END_BLOCK_MESSAGE: Record<NonNullable<InvoiceSkippableRecord['blockReason']>, string> = {
+  paid: '支払い済みのためスキップ・終了できません',
+  reserved: '振込予約済みです。ダッシュボードで支払い予約のチェックを外すとスキップ・終了できます',
+  lump: '残りをまとめた行です。先にまとめを取り消してください',
+}
+const SKIP_MULTIPLE_MESSAGE = '同じクライアントの行が複数あります。スキップはダッシュボード、終了はマスタのアサインから行ってください'
 
-// 判定理由の1行に出す「今月はスキップ」の口。NG行の先頭がクライアント名と完全一致する月次レコードだけを引く
-// （立替経費の同じ形の行は完全一致で当たらないので対象外のまま）。対応するレコードが無い行は何も出さない。
-// 同じクライアント名の行が複数ある委託者は、NG行がどちらを指すか決められないのでボタンを出さず理由だけ出す
-// （違う行をスキップさせるより、ダッシュボードで行を見て操作してもらう方が安全なため）。
-function skipSlotOfLine(
-  r: InvoiceCheckRow,
-  line: InvoiceNoteLine,
+interface LineActionHandlers {
   onSkip: (record: InvoiceSkippableRecord) => void
-): SkipSlot | null {
-  if (line.mark !== 'ng' || !line.text.endsWith(CLIENT_MISSING_SUFFIX)) return null
+  onEnd: (record: InvoiceSkippableRecord) => void
+  onLump: (record: InvoiceSkippableRecord, months: number, total: number) => void
+}
+
+// 判定理由の1行に出す操作の口。NG行の先頭がクライアント名と完全一致する月次レコードだけを引く
+// （立替経費の同じ形の行は完全一致で当たらないので対象外のまま）。対応するレコードが無い行は何も出さない。
+function lineActionsOf(r: InvoiceCheckRow, line: InvoiceNoteLine, handlers: LineActionHandlers): LineActions | null {
+  if (line.mark !== 'ng') return null
+  if (line.text.endsWith(CLIENT_MISSING_SUFFIX)) return missingLineActions(r, line, handlers)
+  return amountMismatchLineActions(r, line, handlers)
+}
+
+// 「見当たりません」の行: 今月はスキップ・終了。
+// 同じクライアント名の行が複数ある委託者は、NG行がどちらを指すか決められないのでボタンを出さず理由だけ出す
+// （違う行をスキップ・終了させるより、ダッシュボードやマスタで行を見て操作してもらう方が安全なため）。
+function missingLineActions(r: InvoiceCheckRow, line: InvoiceNoteLine, handlers: LineActionHandlers): LineActions | null {
   const matched = r.skippable_records.filter((rec) => line.text.startsWith(`${rec.clientName}${CLIENT_MISSING_AFTER_NAME}`))
   if (matched.length === 0) return null
+  if (matched.length > 1) return { buttons: [], reasons: [SKIP_MULTIPLE_MESSAGE] }
   const [rec] = matched
-  if (matched.length > 1) {
-    return { kind: 'reason', text: SKIP_MULTIPLE_MESSAGE }
+  if (rec.blockReason && rec.endBlockReason === rec.blockReason) {
+    return { buttons: [], reasons: [SKIP_AND_END_BLOCK_MESSAGE[rec.blockReason]] }
   }
-  if (rec.blockReason) return { kind: 'reason', text: SKIP_BLOCK_MESSAGE[rec.blockReason] }
-  return { kind: 'button', onSkip: () => onSkip(rec) }
+  const actions: LineActions = { buttons: [], reasons: [] }
+  if (rec.blockReason) actions.reasons.push(SKIP_BLOCK_MESSAGE[rec.blockReason])
+  else actions.buttons.push({ label: '今月はスキップ', onClick: () => handlers.onSkip(rec) })
+  if (rec.endBlockReason) actions.reasons.push(END_BLOCK_MESSAGE[rec.endBlockReason])
+  else actions.buttons.push({ label: '終了', onClick: () => handlers.onEnd(rec) })
+  return actions
+}
+
+// 金額ずれの行: 請求額が予定額（その行の金額）のちょうど k 倍（k ≥ 2）で、支払期間の残りに収まり、
+// まとめられる行なら「k か月分まとめる」を出す。条件に合わないときは理由も出さない
+// （金額ずれ全般は原因がさまざまで、まとめられない理由を毎回出すとノイズになるため）。
+function amountMismatchLineActions(r: InvoiceCheckRow, line: InvoiceNoteLine, handlers: LineActionHandlers): LineActions | null {
+  const matched = r.skippable_records.filter((rec) => line.text.startsWith(`${rec.clientName}${AMOUNT_MISMATCH_AFTER_NAME}`))
+  if (matched.length !== 1) return null
+  const [rec] = matched
+  if (rec.amount === null || rec.amount <= 0 || rec.lumpBlockReason !== null || rec.lumpRemaining === null) return null
+  const billedText = /^([\d,]+)　/.exec(line.text.slice(`${rec.clientName}${AMOUNT_MISMATCH_AFTER_NAME}`.length))
+  if (!billedText) return null
+  const billed = Number(billedText[1].replace(/,/g, ''))
+  if (!Number.isSafeInteger(billed) || billed % rec.amount !== 0) return null
+  const months = billed / rec.amount
+  if (months < 2 || months > rec.lumpRemaining) return null
+  return { buttons: [{ label: `${months}か月分まとめる`, onClick: () => handlers.onLump(rec, months, billed) }], reasons: [] }
+}
+
+// 最後の支払月（行の月＝支払月の前月）の表記。年をまたぐときだけ年を付ける。
+function lastPayoutMonthText(payoutYear: number, payoutMonth: number): string {
+  const last = addMonthsOf(payoutYear, payoutMonth, -1)
+  return last.year === payoutYear ? `${last.month}月` : `${last.year}年${last.month}月`
 }
 
 // 明細から登録先アサインを推定する。照合本体（lib/invoice-check）と同じ resolveItemClient を使い、
@@ -1510,6 +1579,13 @@ export default function InvoiceCheckClient() {
   const [approveTarget, setApproveTarget] = useState<InvoiceCheckRow | null>(null)
   const [manualOkTarget, setManualOkTarget] = useState<InvoiceCheckRow | null>(null)
   const [skipTarget, setSkipTarget] = useState<{ row: InvoiceCheckRow; record: InvoiceSkippableRecord } | null>(null)
+  const [endTarget, setEndTarget] = useState<{ row: InvoiceCheckRow; record: InvoiceSkippableRecord } | null>(null)
+  const [lumpTarget, setLumpTarget] = useState<{
+    row: InvoiceCheckRow
+    record: InvoiceSkippableRecord
+    months: number
+    total: number
+  } | null>(null)
   const [cautionBusyId, setCautionBusyId] = useState<string | null>(null)
   // 返信の文面の編集中の値（請求書ごと）。base は編集を始めたときの下書きで、再チェックなどで
   // サーバーの下書きが作り直されたら（＝判定が変わったら）古い編集は捨てて新しい下書きを見せる。
@@ -1688,6 +1764,56 @@ export default function InvoiceCheckClient() {
       return
     }
     await recheck(target.row.id)
+  }
+
+  // 終了・まとめも、スキップと同じく判定を変えるには再チェックが要るので続けて走らせる。
+  async function confirmEnd() {
+    const target = endTarget
+    setEndTarget(null)
+    if (!target) return
+    setError(null)
+    try {
+      const res = await fetch(`/api/checklist/records/${target.record.id}/end`, { method: 'POST' })
+      if (!res.ok) {
+        setError(await readErrorMessage(res, '終了にできませんでした。'))
+        return
+      }
+    } catch {
+      setError('通信に失敗しました。接続を確認して再度お試しください。')
+      return
+    }
+    await recheck(target.row.id)
+  }
+
+  async function confirmLump() {
+    const target = lumpTarget
+    setLumpTarget(null)
+    if (!target) return
+    setError(null)
+    try {
+      const res = await fetch(`/api/checklist/records/${target.record.id}/lump`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ months: target.months, total_amount: target.total }),
+      })
+      if (!res.ok) {
+        setError(await readErrorMessage(res, 'まとめに失敗しました。'))
+        return
+      }
+    } catch {
+      setError('通信に失敗しました。接続を確認して再度お試しください。')
+      return
+    }
+    await recheck(target.row.id)
+  }
+
+  // 判定理由の行の操作（スキップ・終了・まとめる）を押したときに、どの請求書の操作かを添えて確認ダイアログを開く。
+  function lineActionHandlers(r: InvoiceCheckRow): LineActionHandlers {
+    return {
+      onSkip: (record) => setSkipTarget({ row: r, record }),
+      onEnd: (record) => setEndTarget({ row: r, record }),
+      onLump: (record, months, total) => setLumpTarget({ row: r, record, months, total }),
+    }
   }
 
   function replyTextOf(r: InvoiceCheckRow): string {
@@ -1903,7 +2029,7 @@ export default function InvoiceCheckClient() {
                           notes={r.check_notes}
                           onConfirmCaution={(key, confirmed) => confirmCaution(r.id, key, confirmed)}
                           busy={cautionBusyId === r.id || busy(r.id)}
-                          skipSlotOf={(line) => skipSlotOfLine(r, line, (record) => setSkipTarget({ row: r, record }))}
+                          actionsOf={(line) => lineActionsOf(r, line, lineActionHandlers(r))}
                         />
                       </div>
                       {renderExtras(r, 'mt-1')}
@@ -2063,7 +2189,7 @@ export default function InvoiceCheckClient() {
                       notes={r.check_notes}
                       onConfirmCaution={(key, confirmed) => confirmCaution(r.id, key, confirmed)}
                       busy={cautionBusyId === r.id || busy(r.id)}
-                      skipSlotOf={(line) => skipSlotOfLine(r, line, (record) => setSkipTarget({ row: r, record }))}
+                      actionsOf={(line) => lineActionsOf(r, line, lineActionHandlers(r))}
                     />
                   </div>
                 )}
@@ -2235,6 +2361,53 @@ export default function InvoiceCheckClient() {
           <AlertDialogFooter>
             <AlertDialogCancel>キャンセル</AlertDialogCancel>
             <AlertDialogAction onClick={confirmSkip}>スキップする</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* マスタの支払回数を縮める操作なので、いつの支払いで終わるかと、変わる・変わらないものを見せてから実行する。 */}
+      <AlertDialog open={!!endTarget} onOpenChange={(open) => { if (!open) setEndTarget(null) }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>この支払いを終了しますか？</AlertDialogTitle>
+            <AlertDialogDescription>
+              {endTarget && endTarget.row.payout_year !== null && endTarget.row.payout_month !== null && (
+                <>
+                  {endTarget.record.clientName} への支払いを
+                  {' '}{lastPayoutMonthText(endTarget.row.payout_year, endTarget.row.payout_month)}支払いで終了します。
+                  {endTarget.row.payout_month}月以降の行は作られなくなります。マスタのアサインの支払回数が変わります。
+                  クライアントへの請求は変わりません。
+                  今月だけ払わず来月以降も続けるときは、終了ではなく「今月はスキップ」を使ってください。
+                </>
+              )}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>キャンセル</AlertDialogCancel>
+            <AlertDialogAction onClick={confirmEnd}>終了する</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* 支払額と支払回数が変わる操作なので、何か月分をいくらにまとめるかを見せてから実行する。 */}
+      <AlertDialog open={!!lumpTarget} onOpenChange={(open) => { if (!open) setLumpTarget(null) }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{lumpTarget ? `${lumpTarget.months}か月分をまとめて支払いますか？` : 'まとめて支払いますか？'}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {lumpTarget && (
+                <>
+                  {lumpTarget.record.clientName} の {lumpTarget.row.payout_month}月の支払いを
+                  {' '}{lumpTarget.months}か月分まとめて {formatAmount(lumpTarget.total)} にします。
+                  支払回数を {lumpTarget.months} 回分進めます。まとめた先の月の行は作られなくなります
+                  （支払い前ならダッシュボードで取り消せます）。
+                </>
+              )}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>キャンセル</AlertDialogCancel>
+            <AlertDialogAction onClick={confirmLump}>まとめる</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

@@ -131,28 +131,46 @@ interface PrevPaymentRef {
 
 // 期待する回数（expected）と請求書の回数（ref）のずれ方。null はずれていない。
 // 総数が違うと何回目かを比べても意味が無いため、総数を先に見る。
-function paymentCountDrift(ref: PaymentCountRef, expected: PaymentCountRef): PaymentCountDrift | null {
+// span は今月の行で何か月分を払うか（残りをまとめた行なら2以上）。まとめた月の請求書は
+// 「11/12」と「12/12」のどちらの書き方もありうるため、expected.index 〜 expected.index + span − 1 を許容する。
+function paymentCountDrift(ref: PaymentCountRef, expected: PaymentCountRef, span = 1): PaymentCountDrift | null {
   if (ref.total !== expected.total) return 'total'
-  if (ref.index === expected.index) return null
+  if (ref.index >= expected.index && ref.index <= expected.index + span - 1) return null
   if (ref.index === expected.index - 1) return 'same'
   if (ref.index < expected.index - 1) return 'back'
   return 'ahead'
+}
+
+// 期待する回数の表記。まとめた行（span ≥ 2）は許容する範囲を「11〜12/12」と書く
+// （返信下書きの「今月分は「{expected}」です」にもそのまま入る）。総数を超える回数は無いので上限は総数で止める。
+function expectedCountText(expected: PaymentCountRef, span: number): string {
+  const last = Math.min(expected.index + span - 1, expected.total)
+  return last > expected.index
+    ? `${expected.index}〜${last}/${expected.total}`
+    : `${expected.index}/${expected.total}`
+}
+
+// まとめた行で回数が整合したときにOKの文言へ添える補足。1か月分の行には何も足さない（従来の文言のまま）。
+function lumpCountSuffix(expected: PaymentCountRef, span: number): string {
+  return span > 1 ? `（${span}か月分まとめ・${expectedCountText(expected, span)}）` : ''
 }
 
 // 前月分の請求書の回数（prevRef）から見た、今月分の回数（ref）の期待とずれ。
 // 前月が最終回のときは次の月に契約更新で1回目へ戻るのが正しい運用なので、今月が1回目（総数は更新で変わってよい）なら
 // ずれなしの「更新」とみなす。最終回のまま（まったく同じ）なら same、それ以外は進みすぎ。期待値は更新後の1回目。
 // 最終回でない前月は、前月の回数＋1（総数は同じ）と比べる。
+// span はまとめた月数（paymentCountDrift と同じ）。更新後の1回目からまとめた場合も 1〜span 回目を許容する。
 function paymentCountVsPrev(
   ref: PaymentCountRef,
-  prevRef: PaymentCountRef
+  prevRef: PaymentCountRef,
+  span = 1
 ): { expected: PaymentCountRef; drift: PaymentCountDrift | null; renewal: boolean } {
   if (prevRef.index !== prevRef.total) {
     const expected = { index: prevRef.index + 1, total: prevRef.total }
-    return { expected, drift: paymentCountDrift(ref, expected), renewal: false }
+    return { expected, drift: paymentCountDrift(ref, expected, span), renewal: false }
   }
   const expected = { index: 1, total: ref.total }
-  if (ref.index === 1) return { expected, drift: null, renewal: true }
+  if (ref.index >= 1 && ref.index <= span) return { expected, drift: null, renewal: true }
   const unchanged = ref.index === prevRef.index && ref.total === prevRef.total
   return { expected, drift: unchanged ? 'same' : 'ahead', renewal: false }
 }
@@ -164,10 +182,11 @@ function paymentCountDriftBody(
   clientName: string,
   ref: PaymentCountRef,
   expected: PaymentCountRef,
-  basis: string
+  basis: string,
+  span: number
 ): string {
   const shown = `支払回数（${ref.index}/${ref.total}）`
-  const expectedText = `${expected.index}/${expected.total}`
+  const expectedText = expectedCountText(expected, span)
   switch (drift) {
     case 'same':
       return `${clientName}の${shown}が前月と同じ回数のままです（${basis}では今月分は${expectedText}）`
@@ -184,7 +203,8 @@ function paymentCountReason(
   drift: PaymentCountDrift,
   clientName: string,
   ref: PaymentCountRef,
-  expected: PaymentCountRef
+  expected: PaymentCountRef,
+  span: number
 ): InvoiceNgReason {
   const kinds = {
     same: 'payment_count_same',
@@ -196,7 +216,7 @@ function paymentCountReason(
     kind: kinds[drift],
     client: clientName,
     shown: `${ref.index}/${ref.total}`,
-    expected: `${expected.index}/${expected.total}`,
+    expected: expectedCountText(expected, span),
   }
 }
 
@@ -274,6 +294,8 @@ function checkPaymentCount(
     note: cautionNote(label, '支払回数の記載があります。回数が合っているかご確認ください'),
   }
   if (!target) return isConfirmed ? confirmedNote : genericCaution
+  // 今月の行で何か月分を払うか（残りをまとめた行なら2以上）。回数の許容幅と表記に使う。
+  const span = Math.max(1, target.monthsCovered)
 
   const ngNote = (
     drift: PaymentCountDrift,
@@ -281,14 +303,14 @@ function checkPaymentCount(
     basis: string
   ): Extract<InvoicePaymentCountNote, { mark: 'ng' }> => ({
     mark: 'ng',
-    note: cautionNote(label, paymentCountDriftBody(drift, target.clientName, ref, expected, basis)),
-    reason: paymentCountReason(drift, target.clientName, ref, expected),
+    note: cautionNote(label, paymentCountDriftBody(drift, target.clientName, ref, expected, basis, span)),
+    reason: paymentCountReason(drift, target.clientName, ref, expected, span),
   })
 
   // 前月分の請求書の同じクライアントの回数から1つ進んだものを、今月分の期待値とする。
   // 前月が最終回のときだけは、契約更新で1回目に戻るのが正しい運用のため、戻りとして誤ってNGにしないよう別扱いにする。
   const prevRef = prev?.count ?? null
-  const prevCheck = prevRef ? paymentCountVsPrev(ref, prevRef) : null
+  const prevCheck = prevRef ? paymentCountVsPrev(ref, prevRef, span) : null
   const prevExpected = prevCheck?.expected ?? null
   const prevDrift = prevCheck?.drift ?? null
   const isRenewal = prevCheck?.renewal ?? false
@@ -307,18 +329,24 @@ function checkPaymentCount(
       : null
 
   if (masterExpected) {
-    const masterDrift = paymentCountDrift(ref, masterExpected)
-    if (!masterDrift) return { mark: 'ok', note: `${target.clientName}　${shown}は支払予定と整合しています` }
+    const masterDrift = paymentCountDrift(ref, masterExpected, span)
+    if (!masterDrift) {
+      return { mark: 'ok', note: `${target.clientName}　${shown}は支払予定と整合しています${lumpCountSuffix(masterExpected, span)}` }
+    }
     if (isConfirmed) return confirmedNote
     // 前月の請求書が無ければマスタしか比べる相手が無いので、従来どおりマスタ基準でNGにする。
     if (!prevRef || !prevExpected) return ngNote(masterDrift, masterExpected, 'マスタの支払期間')
     // マスタの支払期間が実際の契約とずれていることがあり（契約更新で数え直しなど）、前月から正しく進んでいる
     // 請求書までNGにしてしまうため、前月比較と食い違うときは注意にとどめる（どちらが正しいかは人が決める）。
     if (!prevDrift) {
-      const masterText = `マスタの支払期間（今月分は${masterExpected.index}/${masterExpected.total}）`
+      const masterText = `マスタの支払期間（今月分は${expectedCountText(masterExpected, span)}）`
+      // まとめた行は前月から何回進んでいてもよい（span の範囲）ため、「1回進んで」とは書かない。
+      const prevText = span > 1
+        ? `前月の請求書（${prevRef.index}/${prevRef.total}）からは${span}か月分まとめとして整合していますが`
+        : `前月の請求書（${prevRef.index}/${prevRef.total}）から1回進んでいますが`
       const body = isRenewal
         ? `${target.clientName}の前月の請求書（${prevRef.index}/${prevRef.total}）が最終回のため契約更新（今月は${ref.index}/${ref.total}）とみなしますが、${masterText}とは合いません。マスタの登録が更新に追いついていない可能性があります`
-        : `${target.clientName}の${shown}は前月の請求書（${prevRef.index}/${prevRef.total}）から1回進んでいますが、${masterText}とは合いません。請求書とマスタのどちらかが実際と違う可能性があります`
+        : `${target.clientName}の${shown}は${prevText}、${masterText}とは合いません。請求書とマスタのどちらかが実際と違う可能性があります`
       return { mark: 'caution', note: cautionNote(label, body) }
     }
     // 前月とも合わない（前月のまま・戻り・進みすぎ・総数違い）なら、マスタの正しさに関わらず請求書が誤りと見てよい。
@@ -342,8 +370,10 @@ function checkPaymentCount(
     return {
       mark: 'ok',
       note: isRenewal
-        ? `${target.clientName}　${shown}は前月の請求書（${prevRef.index}/${prevRef.total}が最終回）から契約更新として始まっていて整合しています`
-        : `${target.clientName}　${shown}は前月の請求書（${prevRef.index}/${prevRef.total}）から1回進んでいて整合しています`,
+        ? `${target.clientName}　${shown}は前月の請求書（${prevRef.index}/${prevRef.total}が最終回）から契約更新として始まっていて整合しています${lumpCountSuffix(prevExpected, span)}`
+        : span > 1
+          ? `${target.clientName}　${shown}は前月の請求書（${prevRef.index}/${prevRef.total}）から見て整合しています${lumpCountSuffix(prevExpected, span)}`
+          : `${target.clientName}　${shown}は前月の請求書（${prevRef.index}/${prevRef.total}）から1回進んでいて整合しています`,
     }
   }
   if (isConfirmed) return confirmedNote
