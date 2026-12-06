@@ -2,7 +2,7 @@ import { serverError } from '@/lib/api-error'
 import { NextRequest } from 'next/server'
 import { db } from '@/lib/db'
 import { assignments, monthlyRecords } from '@/lib/schema'
-import { and, eq, inArray, sql } from 'drizzle-orm'
+import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm'
 import { nowJST } from '@/lib/dates'
 import { generateMonthlyRecords, isPaymentActiveForMonth, untouchedPayoutRecordCondition } from '@/lib/monthly-records'
 
@@ -82,7 +82,43 @@ export async function PATCH(
       return Response.json({ error: '更新する項目がありません。' }, { status: 400 })
     }
 
+    // 控えの追従で「生成時のまま（＝旧契約額）」の行を見分けるため、更新前の契約額を取っておく。
+    const [before] = patch.contractor_payout_amount !== undefined
+      ? await db
+          .select({ contractor_payout_amount: assignments.contractor_payout_amount })
+          .from(assignments)
+          .where(eq(assignments.id, id))
+      : []
+
     await db.update(assignments).set(patch).where(eq(assignments.id, id))
+
+    // 契約額を変えたときは、生成済みの月次行の控え（payout_amount_snapshot）も今月以降のぶんだけ追従させる。
+    // 控えは生成時の契約額のまま固定されるため、これが無いとマスタを直しても請求書チェックの支払予定額が
+    // 古い額のまま残り、正しい請求書がNGになる。
+    // 過去月・受領済み・支払予約済み・支払済みの月は確定した数字なので遡って変えない。
+    // 残りの月をまとめた行（months_covered>1）は人が決めた合計額、旧契約額と違う控えは
+    // ダッシュボードで手で直した額なので、どちらも上書きしない。
+    if (before && patch.contractor_payout_amount !== undefined && before.contractor_payout_amount !== patch.contractor_payout_amount) {
+      const now = nowJST()
+      const cutoff = now.getFullYear() * 12 + (now.getMonth() + 1)
+      await db
+        .update(monthlyRecords)
+        .set({ payout_amount_snapshot: patch.contractor_payout_amount })
+        .where(
+          and(
+            eq(monthlyRecords.assignment_id, id),
+            sql`${monthlyRecords.year} * 12 + ${monthlyRecords.month} >= ${cutoff}`,
+            isNull(monthlyRecords.invoice_received_at),
+            isNull(monthlyRecords.payment_reserved_at),
+            isNull(monthlyRecords.contractor_paid_at),
+            eq(monthlyRecords.months_covered, 1),
+            or(
+              isNull(monthlyRecords.payout_amount_snapshot),
+              eq(monthlyRecords.payout_amount_snapshot, before.contractor_payout_amount)
+            )
+          )
+        )
+    }
 
     // 開始月・回数の編集後も、表示中の月に該当する月次レコードを自動生成する。
     const today = nowJST()
