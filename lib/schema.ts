@@ -1,6 +1,6 @@
 import { pgTable, pgEnum, uuid, text, integer, boolean, timestamp, date, jsonb, unique } from 'drizzle-orm/pg-core'
 import { relations, sql } from 'drizzle-orm'
-import type { CASH_BALANCE_SOURCES, CASHFLOW_DIRECTIONS, EXPENSE_CATEGORIES, INVOICE_CHECK_TRIGGERS, INVOICE_EXTRA_DECISIONS, INVOICE_REPLY_KINDS, INVOICE_REPLY_STATES, PAYROLL_KINDS } from './config'
+import type { CASH_BALANCE_SOURCES, CASHFLOW_DIRECTIONS, EXPENSE_CATEGORIES, FORECAST_RULE_ACTIONS, FORECAST_RULE_TARGETS, INVOICE_CHECK_TRIGGERS, INVOICE_EXTRA_DECISIONS, INVOICE_REPLY_KINDS, INVOICE_REPLY_STATES, PAYROLL_KINDS } from './config'
 
 // ─── Enums ────────────────────────────────────────────────────────────────────
 
@@ -693,6 +693,34 @@ export const forecastSnapshots = pgTable('forecast_snapshots', {
   payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
 }, (t) => [unique().on(t.year, t.month)])
 
+// 見通しのパターン（「角谷さんは止め、井上は1月から」など、払い方を変えた場合の見通し）。
+// 「予定どおり」は行を持たない（パターンを選んでいない＝ルールが無い状態）。
+export const forecastScenarios = pgTable('forecast_scenarios', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  name: text('name').notNull(),
+  sort_order: integer('sort_order').notNull().default(0),
+  created_at: timestamp('created_at', { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+})
+
+// パターンの変更点1件。見通しの行の (target, target_id, 何月分) に当てて、外すか日付を動かす。
+// target_id は target ごとに指す先が違う（billing=clients.id / payout=contractors.id /
+// payroll=payroll_recipients.id / fixed=cashflow_fixed_items.id）ため外部キーは張らない。
+// 相手を消してもルールは残るが、当たる行が無くなるだけで見通しは壊れない。
+// move は1か月分だけ（from_month = to_month）。外す範囲の to_month が null なら、それ以降ずっと。
+export const forecastScenarioRules = pgTable('forecast_scenario_rules', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  scenario_id: uuid('scenario_id').notNull().references(() => forecastScenarios.id, { onDelete: 'cascade' }),
+  target: text('target').$type<(typeof FORECAST_RULE_TARGETS)[number]>().notNull(),
+  target_id: uuid('target_id').notNull(),
+  // 'YYYY-MM-01'（何月分から・何月分まで）
+  from_month: date('from_month', { mode: 'string' }).notNull(),
+  to_month: date('to_month', { mode: 'string' }),
+  action: text('action').$type<(typeof FORECAST_RULE_ACTIONS)[number]>().notNull(),
+  move_date: date('move_date', { mode: 'string' }),
+  memo: text('memo'),
+  created_at: timestamp('created_at', { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+})
+
 // ─── Relations ────────────────────────────────────────────────────────────────
 
 export const contractorsRelations = relations(contractors, ({ many }) => ({
@@ -838,3 +866,5 @@ export type CashBalanceSnapshot = typeof cashBalanceSnapshots.$inferSelect
 export type CashflowFixedItem = typeof cashflowFixedItems.$inferSelect
 export type CashflowMonthAmount = typeof cashflowMonthAmounts.$inferSelect
 export type ForecastSnapshot = typeof forecastSnapshots.$inferSelect
+export type ForecastScenarioRow = typeof forecastScenarios.$inferSelect
+export type ForecastScenarioRuleRow = typeof forecastScenarioRules.$inferSelect

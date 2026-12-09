@@ -5,6 +5,8 @@ import {
   EXPENSE_ITEM_KINDS,
   EXPENSE_ITEM_NOTE_MAX_LENGTH,
   EXPENSE_PAY_METHODS,
+  FORECAST_RULE_ACTIONS,
+  FORECAST_RULE_TARGETS,
   PAYROLL_KINDS,
   PAYMENT_REQUEST_STATUSES,
 } from '@/lib/config'
@@ -561,6 +563,37 @@ export const monthAmountKeySchema = z.object({
 })
 export const monthAmountPutSchema = monthAmountKeySchema.extend({
   amount: moneyInt.refine((n) => n <= INT4_MAX, { message: '金額が大きすぎます' }),
+})
+
+// 見通しのパターン。copy_from を渡すと、そのパターンの変更点を複製して作る（「いま選んでいるパターンを元にする」）。
+export const forecastScenarioCreateSchema = z.object({
+  name: z.string().trim().min(1, { message: 'パターンの名前を入れてください' }).max(60, { message: 'パターンの名前は60文字までにしてください' }),
+  copy_from: z.preprocess((v) => (v === '' || v === undefined ? null : v), z.uuid({ message: '元にするパターンの指定が不正です' }).nullable()).optional(),
+})
+export const forecastScenarioPatchSchema = z.object({
+  name: forecastScenarioCreateSchema.shape.name.optional(),
+  sort_order: z.coerce.number().int().min(0).optional(),
+})
+
+// パターンの変更点。月は 'YYYY-MM'（保存時に1日を付ける）。move は1か月分だけで、動かす日が要る。
+// 組み合わせの確かめ（move は from=to・日付必須、to は from 以降）は superRefine で一緒に行う（このスキーマは .partial() しないため）。
+export const forecastRuleCreateSchema = z.object({
+  target: z.enum(FORECAST_RULE_TARGETS, { message: '変更する行の種類が不正です' }),
+  target_id: z.uuid({ message: '変更する行の指定が不正です' }),
+  from_month: yearMonthField,
+  to_month: z.preprocess((v) => (v === '' || v === undefined ? null : v), yearMonthField.nullable()).optional(),
+  action: z.enum(FORECAST_RULE_ACTIONS, { message: '外すか日付を変えるかを選んでください' }),
+  move_date: z.preprocess((v) => (v === '' || v === undefined ? null : v), isoDate.nullable()).optional(),
+  memo: optionalTrimmedText.optional(),
+}).superRefine((v, ctx) => {
+  if (v.action === 'move') {
+    if (!v.move_date) ctx.addIssue({ code: 'custom', message: '動かす日を入れてください', path: ['move_date'] })
+    if (v.to_month && v.to_month !== v.from_month) {
+      ctx.addIssue({ code: 'custom', message: '日付を変えられるのは1か月分だけです', path: ['to_month'] })
+    }
+  } else if (v.to_month && v.to_month < v.from_month) {
+    ctx.addIssue({ code: 'custom', message: '終わりの月は始めの月以降にしてください', path: ['to_month'] })
+  }
 })
 
 type ParseResult<T> = { ok: true; data: T } | { ok: false; message: string }

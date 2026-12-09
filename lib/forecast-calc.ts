@@ -1,4 +1,12 @@
-import type { ForecastLine, ForecastMilestone, ForecastMonthEnd, ForecastPoint, ForecastResult } from './ui-types'
+import type {
+  ForecastLine,
+  ForecastMilestone,
+  ForecastMonthEnd,
+  ForecastPoint,
+  ForecastResult,
+  ForecastRuleTarget,
+  ForecastScenarioRule,
+} from './ui-types'
 
 // 見通しの計算のうち、DBを読まない部分だけを集める（行の組み立ては lib/forecast）。
 // 手作業で作っていた見通しページと同じ答えになることを、DBに繋がずに確かめられるよう分けてある。
@@ -170,4 +178,79 @@ export function computeForecast(input: {
     points,
     firstShortDate: points.find((p) => p.balance < 0)?.date ?? null,
   }
+}
+
+// ─── パターンの変更点（forecast_scenario_rules）を行に当てる ─────────────────────────────
+// ルールは「何月分か」（行の targetYear / targetMonth）で当てる。実際に動く日（date）で当てないのは、
+// 前月の未払いを開始日の翌日に寄せた行のように、日付が何月分かと食い違う行があるため。
+
+type RuleLike = Pick<ForecastScenarioRule, 'id' | 'target' | 'target_id' | 'from_month' | 'to_month' | 'action' | 'move_date'>
+
+// 'YYYY-MM-01'（または 'YYYY-MM'）の月の通し番号。
+function monthNumber(date: string): number {
+  const [y, m] = date.split('-').map(Number)
+  return y * 12 + m
+}
+
+// その相手・その月に当たるルール。重なるルールがあれば後のもの（作った順に並べて渡す＝新しいもの）を優先する
+// （あとから「やっぱりこの月は外す」と足したときに、前のルールを消さなくても新しい方が効くようにするため）。
+export function findScenarioRule<R extends RuleLike>(
+  rules: readonly R[],
+  target: ForecastRuleTarget,
+  id: string,
+  year: number,
+  month: number,
+): R | null {
+  const idx = year * 12 + month
+  let found: R | null = null
+  for (const r of rules) {
+    if (r.target !== target || r.target_id !== id) continue
+    const from = monthNumber(r.from_month)
+    // move は1か月分だけ。to_month が入っていても from の月だけに当てる。
+    const to = r.action === 'move' ? from : r.to_month ? monthNumber(r.to_month) : Infinity
+    if (idx < from || idx > to) continue
+    found = r
+  }
+  return found
+}
+
+// 行にルールを当てる。外した行は excludedLines に移し（画面で打ち消し線にして残すため）、
+// 日付を動かす行は move_date をそのまま使う（銀行休業日の寄せはしない。本人が選んだ日だから）。
+// source の無い行（源泉所得税・住民税）はここでは触らない。給与への連動は lib/forecast で給与の段階で当てる。
+export function applyScenarioRules(
+  lines: ForecastLine[],
+  rules: readonly RuleLike[],
+): { lines: ForecastLine[]; excludedLines: ForecastLine[] } {
+  if (rules.length === 0) return { lines, excludedLines: [] }
+  const kept: ForecastLine[] = []
+  const excludedLines: ForecastLine[] = []
+  for (const line of lines) {
+    const rule = line.source
+      ? findScenarioRule(rules, line.source.target, line.source.id, line.targetYear, line.targetMonth)
+      : null
+    if (!rule) {
+      kept.push(line)
+    } else if (rule.action === 'exclude') {
+      excludedLines.push({ ...line, ruleId: rule.id })
+    } else if (rule.move_date) {
+      kept.push({ ...line, date: rule.move_date, movedFrom: line.date, ruleId: rule.id })
+    } else {
+      kept.push(line)
+    }
+  }
+  return { lines: kept, excludedLines }
+}
+
+// 変更点を日本語にする（「役員報酬 角谷貴将 11月分〜2月分を外す」「給与 井上晃志朗 12月分を 1/25 に払う」）。
+// 年は書かない（見通しは数か月先までなので、月だけで取り違えないため）。
+export function describeScenarioRule(rule: RuleLike, targetLabel: string, direction: 'in' | 'out'): string {
+  const month = (date: string) => `${Number(date.slice(5, 7))}月分`
+  const from = month(rule.from_month)
+  if (rule.action === 'move') {
+    const to = rule.move_date ? `${Number(rule.move_date.slice(5, 7))}/${Number(rule.move_date.slice(8, 10))}` : '?'
+    return `${targetLabel} ${from}を ${to} に${direction === 'in' ? '受け取る' : '払う'}`
+  }
+  if (rule.to_month == null) return `${targetLabel} ${from}から先をすべて外す`
+  if (rule.to_month === rule.from_month) return `${targetLabel} ${from}を外す`
+  return `${targetLabel} ${from}〜${month(rule.to_month)}を外す`
 }

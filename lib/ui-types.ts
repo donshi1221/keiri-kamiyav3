@@ -949,6 +949,67 @@ export interface ForecastLine {
   amount: number
   status: ForecastStatus
   href?: string
+  // パターンの変更点を当てる相手（請求はクライアント、外注は委託者、給与は受取人、決まった出入りはその行）。
+  // 源泉所得税・住民税は給与に連動させるので持たない。
+  source?: ForecastLineSource
+  // パターンの変更点で外した・日付を動かした行は、そのルールの id（画面の「戻す」で消すため）。
+  ruleId?: string
+  // 日付を動かした行の、動かす前の日（画面に「◯/◯から移動」と出すため）。
+  movedFrom?: string
+}
+
+// ─── 見通しのパターン（forecast_scenarios / forecast_scenario_rules）─────────────────────────────
+export type ForecastRuleTarget = 'billing' | 'payout' | 'payroll' | 'fixed'
+export type ForecastRuleAction = 'exclude' | 'move'
+
+export interface ForecastLineSource {
+  target: ForecastRuleTarget
+  id: string
+}
+
+// パターンの変更点1件（DB の行と同じ形）。from_month / to_month は 'YYYY-MM-01'、to_month が null ならそれ以降ずっと。
+// move は1か月分だけ（from_month = to_month）で、move_date に動かす。
+export interface ForecastScenarioRule {
+  id: string
+  scenario_id: string
+  target: ForecastRuleTarget
+  target_id: string
+  from_month: string
+  to_month: string | null
+  action: ForecastRuleAction
+  move_date: string | null
+  memo: string | null
+  created_at: string
+}
+
+// 画面に出す変更点。description は「役員報酬 角谷貴将 11月分〜2月分を外す」のような日本語。
+export interface ForecastScenarioRuleView extends ForecastScenarioRule {
+  description: string
+}
+
+export interface ForecastScenario {
+  id: string
+  name: string
+  sort_order: number
+  created_at: string
+  rules: ForecastScenarioRuleView[]
+}
+
+// 比べる表とグラフ用の、1パターン分の結果（行の明細は持たない）。id が null は「予定どおり」。
+export interface ForecastCompareItem {
+  id: string | null
+  name: string
+  monthEnds: ForecastMonthEnd[]
+  firstShortDate: string | null
+  points: ForecastPoint[]
+}
+
+// GET /api/forecast/compare の応答。残高が無いときは startDate / endDate が null で items は空。
+export interface ForecastCompareResponse {
+  startDate: string | null
+  endDate: string | null
+  marks: string[]
+  items: ForecastCompareItem[]
 }
 
 // 節目ごとに入れる額。add は「前の節目までの不足はちょうど埋めた前提で、この節目までに新しく入れる額」。
@@ -1018,4 +1079,10 @@ export interface ForecastResponse extends ForecastResult {
   warnings: string[]
   months: { year: number; month: number }[]
   variables: ForecastVariableInput[]
+  // 選んでいるパターン（null は「予定どおり」）。指定されたパターンが見つからないときも null に戻す。
+  scenarioId: string | null
+  // 選んでいるパターンで外した行（画面で打ち消し線にして残し、「戻す」を出すため）。
+  excludedLines: ForecastLine[]
+  // 保存してあるパターンの一覧（変更点つき）。
+  scenarios: ForecastScenario[]
 }

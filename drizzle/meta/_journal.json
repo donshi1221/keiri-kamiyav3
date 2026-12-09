@@ -309,6 +309,13 @@
       "when": 1796796799335,
       "tag": "0043_small_grey_gargoyle",
       "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "7",
+      "when": 1796801007062,
+      "tag": "0044_jittery_crusher_hogan",
+      "breakpoints": true
     }
   ]
 }

@@ -2,33 +2,38 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
-import { CheckCircle2, Loader2, PencilLine, RefreshCw, TriangleAlert } from 'lucide-react'
+import { CalendarClock, CheckCircle2, Loader2, PencilLine, RefreshCw, TriangleAlert } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import ErrorToast from '@/app/components/error-toast'
 import { FormDialog } from '@/app/components/form-dialog'
 import { cn } from '@/lib/utils'
 import { nowJST } from '@/lib/dates'
 import { monthEndDate, toBusinessDay } from '@/lib/forecast-calc'
+import { FORECAST_BASE_SCENARIO_NAME } from '@/lib/config'
 import type {
   ForecastCategory,
+  ForecastCompareResponse,
   ForecastLine,
   ForecastMilestone,
-  ForecastPoint,
   ForecastResponse,
+  ForecastScenario,
   ForecastVariableInput,
 } from '@/lib/ui-types'
+import { dayLabel, readErrorMessage, shortDay, signedYen, yen } from './forecast-format'
+import {
+  CompareSection,
+  CreateScenarioDialog,
+  LineMenu,
+  RuleDialog,
+  ScenarioBar,
+  ScenarioChanges,
+  ScenarioChart,
+  UndoRuleButton,
+  type RuleDialogState,
+} from './forecast-scenarios'
 
-const yen = (n: number) => `${n < 0 ? '−' : ''}¥${Math.abs(n).toLocaleString('ja-JP')}`
-const signedYen = (n: number) => `${n > 0 ? '＋' : n < 0 ? '−' : ''}¥${Math.abs(n).toLocaleString('ja-JP')}`
-const man = (n: number) => `${n < 0 ? '−' : ''}${(Math.abs(n) / 10000).toFixed(1)}万`
-
-// 'YYYY-MM-DD' → 「12/25(金)」。日付の文字列をそのまま分けて読み、端末のタイムゾーンで日がずれないようにする。
-function dayLabel(date: string): string {
-  const [y, m, d] = date.split('-').map(Number)
-  const weekday = '日月火水木金土'[new Date(Date.UTC(y, m - 1, d)).getUTCDay()]
-  return `${m}/${d}(${weekday})`
-}
-const shortDay = (date: string) => `${Number(date.slice(5, 7))}/${Number(date.slice(8, 10))}`
+// 選んでいるパターンを URL に持つときのクエリ名（再読み込みしても同じパターンに戻すため）。
+const SCENARIO_PARAM = 's'
 
 function todayValue(): string {
   const d = nowJST()
@@ -55,11 +60,6 @@ const CATEGORY_CLASS: Record<ForecastCategory, string> = {
   fixed: 'bg-secondary text-muted-foreground',
 }
 
-async function readErrorMessage(res: Response, fallback: string) {
-  const data = (await res.json().catch(() => null)) as { error?: string } | null
-  return typeof data?.error === 'string' ? data.error : fallback
-}
-
 // 保存できたことを短く知らせる（数秒で消える）。失敗の知らせは ErrorToast（下に出て残る）と分け、
 // 「できた」は邪魔にならない上部に出す。
 function SuccessToast({ message }: { message: string }) {
@@ -81,27 +81,43 @@ function ForecastSkeleton() {
   return (
     <div className="space-y-6" aria-busy="true" aria-label="読み込み中">
       <div className={cn(block, 'h-28')} />
+      <div className={cn(block, 'h-14')} />
+      <div className={cn(block, 'h-48')} />
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <div className={cn(block, 'h-24')} />
         <div className={cn(block, 'h-24')} />
         <div className={cn(block, 'h-24')} />
       </div>
       <div className={cn(block, 'h-64')} />
-      <div className={cn(block, 'h-56')} />
       <div className={cn(block, 'h-80')} />
     </div>
   )
 }
 
+function writeScenarioToUrl(id: string | null) {
+  const params = new URLSearchParams(window.location.search)
+  if (id) params.set(SCENARIO_PARAM, id)
+  else params.delete(SCENARIO_PARAM)
+  const query = params.toString()
+  // 履歴を積まずに置き換える（戻るボタンでパターンの切り替えを1つずつ戻らせないため）。
+  window.history.replaceState(null, '', query ? `?${query}` : window.location.pathname)
+}
+
 export default function ForecastClient() {
   const [data, setData] = useState<ForecastResponse | null>(null)
+  const [compare, setCompare] = useState<ForecastCompareResponse | null>(null)
+  const [scenarioId, setScenarioId] = useState<string | null>(null)
+  const [switching, setSwitching] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [toast, setToast] = useState<string | null>(null)
   const [reading, setReading] = useState(false)
   const [manualOpen, setManualOpen] = useState(false)
+  const [createOpen, setCreateOpen] = useState(false)
   const snapshotSentRef = useRef(false)
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // 読み込みの途中で別のパターンに切り替えたとき、古い応答で画面を上書きしないよう、最後に頼んだ id を覚えておく。
+  const requestedRef = useRef<string | null>(null)
 
   const showToast = useCallback((message: string) => {
     setToast(message)
@@ -110,13 +126,27 @@ export default function ForecastClient() {
   }, [])
   useEffect(() => () => { if (toastTimerRef.current) clearTimeout(toastTimerRef.current) }, [])
 
-  const load = useCallback(async () => {
+  // 選んでいるパターンの見通しと、全パターンの比べを一緒に読み直す（変更点を足すと両方が変わるため）。
+  const load = useCallback(async (id: string | null) => {
+    requestedRef.current = id
     try {
-      const res = await fetch('/api/forecast', { cache: 'no-store' })
+      const query = id ? `?${new URLSearchParams({ scenario: id })}` : ''
+      const [res, compareRes] = await Promise.all([
+        fetch(`/api/forecast${query}`, { cache: 'no-store' }),
+        fetch('/api/forecast/compare', { cache: 'no-store' }),
+      ])
       if (!res.ok) throw new Error(await readErrorMessage(res, '見通しの読み込みに失敗しました。'))
       const next = (await res.json()) as ForecastResponse
+      const nextCompare = compareRes.ok ? (await compareRes.json()) as ForecastCompareResponse : null
+      if (requestedRef.current !== id) return
       setData(next)
+      setCompare(nextCompare)
       setLoadError(null)
+      // 消したパターンの URL を開いたときなどは、サーバーが予定どおりに戻して返す。画面と URL もそれに合わせる。
+      if (next.scenarioId !== id) {
+        setScenarioId(next.scenarioId)
+        writeScenarioToUrl(next.scenarioId)
+      }
       // 月の最初に見た見通しを控えに残す（後で実際の残高と比べるため）。控えはサーバー側で月1件に限るので、
       // ここでは画面を開いたときの1回だけ送る。控えが残せなくても見通しの表示には関係ないので知らせない。
       if (next.balance && !snapshotSentRef.current) {
@@ -128,7 +158,39 @@ export default function ForecastClient() {
     }
   }, [])
 
-  useEffect(() => { load() }, [load])
+  const selectScenario = useCallback(async (id: string | null) => {
+    setScenarioId(id)
+    writeScenarioToUrl(id)
+    setSwitching(true)
+    await load(id)
+    setSwitching(false)
+  }, [load])
+
+  // URL の ?s= は window から読む（useSearchParams を使うと Suspense の境界が要るため。マスタ管理の画面と同じ読み方）。
+  useEffect(() => {
+    const id = new URLSearchParams(window.location.search).get(SCENARIO_PARAM)
+    setScenarioId(id)
+    load(id)
+  }, [load])
+
+  const reload = useCallback(() => load(requestedRef.current), [load])
+
+  // 変更を送って、うまくいったら読み直してトーストを出す。失敗は ErrorToast に出し、false を返す（ダイアログを閉じないため）。
+  const mutate = useCallback(async (request: () => Promise<Response>, okMessage: string, fallbackError: string): Promise<boolean> => {
+    try {
+      const res = await request()
+      if (!res.ok) {
+        setErrorMsg(await readErrorMessage(res, fallbackError))
+        return false
+      }
+      await reload()
+      showToast(okMessage)
+      return true
+    } catch {
+      setErrorMsg('通信に失敗しました。接続を確認して再度お試しください。')
+      return false
+    }
+  }, [reload, showToast])
 
   async function readFromMoneyForward() {
     if (reading) return
@@ -147,7 +209,7 @@ export default function ForecastClient() {
         setErrorMsg('読めませんでした。手で入れてください。')
         return
       }
-      await load()
+      await reload()
       showToast('マネーフォワードから残高を読みました')
     } catch {
       setErrorMsg('読めませんでした。手で入れてください。')
@@ -169,6 +231,8 @@ export default function ForecastClient() {
     </div>
   )
 
+  const selected = data?.scenarios.find((s) => s.id === scenarioId) ?? null
+
   return (
     <div className="space-y-6">
       {toast && <SuccessToast message={toast} />}
@@ -185,7 +249,7 @@ export default function ForecastClient() {
       {loadError && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-danger-subtle bg-danger-subtle px-4 py-3 text-sm text-danger">
           <span>{loadError}</span>
-          <Button variant="outline" size="sm" className="h-11 md:h-7" onClick={() => { setLoadError(null); load() }}>
+          <Button variant="outline" size="sm" className="h-11 md:h-7" onClick={() => { setLoadError(null); reload() }}>
             再読み込み
           </Button>
         </div>
@@ -204,7 +268,27 @@ export default function ForecastClient() {
       )}
 
       {data?.balance && (
-        <ForecastBody data={data} balanceActions={balanceActions} onChanged={load} showToast={showToast} onError={setErrorMsg} />
+        <ForecastBody
+          data={data}
+          compare={compare}
+          selected={selected}
+          switching={switching}
+          balanceActions={balanceActions}
+          onSelect={selectScenario}
+          onCreate={() => setCreateOpen(true)}
+          onChanged={reload}
+          mutate={mutate}
+          showToast={showToast}
+          onError={setErrorMsg}
+          // 消したあとの読み直しで、サーバーが見つからないパターンを予定どおりに戻して返すので、選び直しはそれに任せる。
+          onDeleteScenario={async (s) => {
+            await mutate(
+              () => fetch(`/api/forecast/scenarios/${s.id}`, { method: 'DELETE' }),
+              `パターン「${s.name}」を消しました`,
+              'パターンを消せませんでした。',
+            )
+          }}
+        />
       )}
 
       <ManualBalanceDialog
@@ -212,22 +296,44 @@ export default function ForecastClient() {
         onClose={() => setManualOpen(false)}
         onSaved={async () => {
           setManualOpen(false)
-          await load()
+          await reload()
           showToast('残高を保存しました')
         }}
         onError={setErrorMsg}
+      />
+
+      <CreateScenarioDialog
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        selected={selected}
+        onError={setErrorMsg}
+        onCreated={async (id) => {
+          setCreateOpen(false)
+          await selectScenario(id)
+          showToast('パターンを作りました')
+        }}
       />
     </div>
   )
 }
 
-function ForecastBody({ data, balanceActions, onChanged, showToast, onError }: {
+type Mutate = (request: () => Promise<Response>, okMessage: string, fallbackError: string) => Promise<boolean>
+
+function ForecastBody({ data, compare, selected, switching, balanceActions, onSelect, onCreate, onChanged, mutate, showToast, onError, onDeleteScenario }: {
   data: ForecastResponse
+  compare: ForecastCompareResponse | null
+  selected: ForecastScenario | null
+  switching: boolean
   balanceActions: React.ReactNode
+  onSelect: (id: string | null) => void
+  onCreate: () => void
   onChanged: () => Promise<void>
+  mutate: Mutate
   showToast: (message: string) => void
   onError: (message: string) => void
+  onDeleteScenario: (scenario: ForecastScenario) => Promise<void>
 }) {
+  const [ruleDialog, setRuleDialog] = useState<RuleDialogState>(null)
   const balance = data.balance!
   const [asOfY, asOfM, asOfD] = balance.as_of.split('-').map(Number)
   const balanceNote = balance.source === 'moneyforward'
@@ -240,6 +346,22 @@ function ForecastBody({ data, balanceActions, onChanged, showToast, onError }: {
   const nextMonth = thisMonth.month === 12 ? { year: thisMonth.year + 1, month: 1 } : { year: thisMonth.year, month: thisMonth.month + 1 }
   const monthEndOf = (ym: { year: number; month: number }) =>
     data.monthEnds.find((m) => m.year === ym.year && m.month === ym.month) ?? null
+
+  const lastMonth = data.months.length > 0
+    ? `${data.months[data.months.length - 1].year}-${String(data.months[data.months.length - 1].month).padStart(2, '0')}`
+    : ''
+  const scenarioName = selected?.name ?? FORECAST_BASE_SCENARIO_NAME
+
+  // 比べの結果がまだ無い（読み込み中・失敗）ときは、選んでいるパターンの線だけを描く。
+  const series = compare && compare.items.length > 0
+    ? compare.items.map((it) => ({ name: it.name, points: it.points }))
+    : [{ name: scenarioName, points: data.points }]
+
+  const deleteRule = (ruleId: string, description: string) => mutate(
+    () => fetch(`/api/forecast/scenarios/${selected!.id}/rules/${ruleId}`, { method: 'DELETE' }),
+    `「${description}」を消しました`,
+    '変更点を消せませんでした。',
+  )
 
   return (
     <>
@@ -257,38 +379,87 @@ function ForecastBody({ data, balanceActions, onChanged, showToast, onError }: {
         </div>
       </section>
 
-      <section className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-        <NeedCard title="今月末までに入れる額" monthEnd={monthEndOf(thisMonth)} />
-        <NeedCard title="来月末までに入れる額" monthEnd={monthEndOf(nextMonth)} />
-        <div className="rounded-lg border bg-card px-4 py-3">
-          <p className="text-xs text-muted-foreground">最初に足りなくなる日</p>
-          {data.firstShortDate ? (
-            <>
-              <p className="mt-1 text-xl font-bold text-danger">{dayLabel(data.firstShortDate)}</p>
-              <p className="mt-1 text-xs text-muted-foreground">何も入れなかった場合</p>
-            </>
-          ) : (
-            <p className="mt-1 text-base font-semibold text-success">足りなくなる日はありません</p>
-          )}
-        </div>
-      </section>
+      <ScenarioBar scenarios={data.scenarios} selectedId={selected?.id ?? null} switching={switching} onSelect={onSelect} onCreate={onCreate} />
 
-      {data.warnings.length > 0 && (
-        <section className="rounded-lg border border-warning-subtle bg-warning-subtle px-4 py-3 text-sm text-warning">
-          <p className="flex items-center gap-2 font-medium">
-            <TriangleAlert size={16} className="shrink-0" />
-            確認してください
-          </p>
-          <ul className="mt-2 list-disc space-y-1 pl-5 text-xs leading-relaxed">
-            {data.warnings.map((w) => <li key={w}>{w}</li>)}
-          </ul>
-        </section>
+      {selected && (
+        <ScenarioChanges
+          key={selected.id}
+          scenario={selected}
+          onDeleteRule={deleteRule}
+          onRename={(name) => mutate(
+            () => fetch(`/api/forecast/scenarios/${selected.id}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ name }),
+            }),
+            'パターンの名前を変えました',
+            '名前を変えられませんでした。',
+          )}
+          onDelete={() => onDeleteScenario(selected)}
+        />
       )}
 
-      <MilestoneSection data={data} />
-      <BalanceChart points={data.points} startDate={balance.as_of} endDate={data.endDate!} marks={data.milestones.map((m) => m.date)} />
-      <VariableSection variables={data.variables} onChanged={onChanged} showToast={showToast} onError={onError} />
-      <LinesSection lines={data.lines} />
+      <CompareSection compare={compare} selectedId={selected?.id ?? null} onSelect={onSelect} />
+      <ScenarioChart series={series} startDate={balance.as_of} endDate={data.endDate!} marks={data.milestones.map((m) => m.date)} />
+
+      {/* ここから下は選んでいるパターンの見通し。切り替え中は古い内容だと分かるよう薄くする。 */}
+      <div className={cn('space-y-6 transition-opacity duration-200', switching && 'opacity-60')} aria-busy={switching}>
+        <p className="text-sm font-medium">
+          「{scenarioName}」の見通し
+        </p>
+        <section className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <NeedCard title="今月末までに入れる額" monthEnd={monthEndOf(thisMonth)} />
+          <NeedCard title="来月末までに入れる額" monthEnd={monthEndOf(nextMonth)} />
+          <div className="rounded-lg border bg-card px-4 py-3">
+            <p className="text-xs text-muted-foreground">最初に足りなくなる日</p>
+            {data.firstShortDate ? (
+              <>
+                <p className="mt-1 text-xl font-bold text-danger">{dayLabel(data.firstShortDate)}</p>
+                <p className="mt-1 text-xs text-muted-foreground">何も入れなかった場合</p>
+              </>
+            ) : (
+              <p className="mt-1 text-base font-semibold text-success">足りなくなる日はありません</p>
+            )}
+          </div>
+        </section>
+
+        {data.warnings.length > 0 && (
+          <section className="rounded-lg border border-warning-subtle bg-warning-subtle px-4 py-3 text-sm text-warning">
+            <p className="flex items-center gap-2 font-medium">
+              <TriangleAlert size={16} className="shrink-0" />
+              確認してください
+            </p>
+            <ul className="mt-2 list-disc space-y-1 pl-5 text-xs leading-relaxed">
+              {data.warnings.map((w) => <li key={w}>{w}</li>)}
+            </ul>
+          </section>
+        )}
+
+        <MilestoneSection data={data} />
+        <VariableSection variables={data.variables} onChanged={onChanged} showToast={showToast} onError={onError} />
+        <LinesSection
+          lines={data.lines}
+          excludedLines={data.excludedLines}
+          scenario={selected}
+          onEdit={setRuleDialog}
+          onUndo={deleteRule}
+        />
+      </div>
+
+      <RuleDialog
+        state={ruleDialog}
+        lastMonth={lastMonth}
+        onClose={() => setRuleDialog(null)}
+        onSubmit={(body, okMessage) => mutate(
+          () => fetch(`/api/forecast/scenarios/${selected!.id}/rules`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          }),
+          okMessage,
+          '変更点を保存できませんでした。',
+        )}
+      />
     </>
   )
 }
@@ -393,65 +564,6 @@ function MilestoneSection({ data }: { data: ForecastResponse }) {
           </li>
         ))}
       </ul>
-    </section>
-  )
-}
-
-// 何も入れなかった場合の残高を、日ごとの階段状の線で描く（新しいチャートの部品は入れない方針のため SVG で描く）。
-// 0円の点線より下に出た所が「足りなくなる」期間。スマホでも目盛りの文字が潰れないよう、幅の下限を決めて横にずらせるようにする。
-function BalanceChart({ points, startDate, endDate, marks }: {
-  points: ForecastPoint[]
-  startDate: string
-  endDate: string
-  marks: string[]
-}) {
-  const W = 720
-  const H = 240
-  const pad = { left: 56, right: 12, top: 12, bottom: 28 }
-  const dayNumber = (date: string) => {
-    const [y, m, d] = date.split('-').map(Number)
-    return Date.UTC(y, m - 1, d) / 86_400_000
-  }
-  const d0 = dayNumber(startDate)
-  const span = Math.max(1, dayNumber(endDate) - d0)
-  const balances = points.map((p) => p.balance)
-  const maxB = Math.max(0, ...balances)
-  const minB = Math.min(0, ...balances)
-  const range = Math.max(1, maxB - minB)
-  const x = (date: string) => pad.left + ((dayNumber(date) - d0) / span) * (W - pad.left - pad.right)
-  const y = (b: number) => pad.top + ((maxB - b) / range) * (H - pad.top - pad.bottom)
-
-  let path = ''
-  points.forEach((p, i) => {
-    path += i === 0 ? `M${x(p.date)},${y(p.balance)}` : ` H${x(p.date)} V${y(p.balance)}`
-  })
-  path += ` H${x(endDate)}`
-
-  return (
-    <section className="rounded-lg border bg-card">
-      <div className="border-b px-4 py-3">
-        <h2 className="font-medium">残高の動き</h2>
-        <p className="mt-1 text-xs text-muted-foreground">何も入れなかった場合の残高です。点線が0円、縦の線が節目です。</p>
-      </div>
-      <div className="overflow-x-auto px-2 py-3">
-        <svg viewBox={`0 0 ${W} ${H}`} className="w-full min-w-[640px]" role="img" aria-label="何も入れなかった場合の残高の動き">
-          {marks.map((m) => (
-            <g key={m}>
-              <line x1={x(m)} x2={x(m)} y1={pad.top} y2={H - pad.bottom} className="stroke-border" strokeWidth={1} />
-              <text x={x(m)} y={H - 10} textAnchor="middle" className="fill-muted-foreground" fontSize={10}>{shortDay(m)}</text>
-            </g>
-          ))}
-          <line x1={pad.left} x2={W - pad.right} y1={y(0)} y2={y(0)} className="stroke-danger" strokeWidth={1} strokeDasharray="4 4" />
-          <text x={pad.left - 6} y={y(0) + 3} textAnchor="end" className="fill-muted-foreground" fontSize={10}>0</text>
-          {maxB > 0 && (
-            <text x={pad.left - 6} y={y(maxB) + 8} textAnchor="end" className="fill-muted-foreground" fontSize={10}>{man(maxB)}</text>
-          )}
-          {minB < 0 && (
-            <text x={pad.left - 6} y={y(minB)} textAnchor="end" className="fill-danger" fontSize={10}>{man(minB)}</text>
-          )}
-          <path d={path} fill="none" className="stroke-primary" strokeWidth={2} strokeLinejoin="round" />
-        </svg>
-      </div>
     </section>
   )
 }
@@ -566,21 +678,39 @@ function VariableRow({ input, onChanged, showToast, onError }: {
   )
 }
 
-function LinesSection({ lines }: { lines: ForecastLine[] }) {
-  const dates = [...new Set(lines.map((l) => l.date))]
+// 外した行も、外さなかったら出ていた日に打ち消し線で残す（何を外したパターンなのかを、日付の並びのまま見返せるように）。
+function LinesSection({ lines, excludedLines, scenario, onEdit, onUndo }: {
+  lines: ForecastLine[]
+  excludedLines: ForecastLine[]
+  scenario: ForecastScenario | null
+  onEdit: (state: RuleDialogState) => void
+  onUndo: (ruleId: string, description: string) => Promise<boolean>
+}) {
+  const rows = [
+    ...lines.map((line) => ({ line, excluded: false })),
+    ...excludedLines.map((line) => ({ line, excluded: true })),
+  ]
+  const dates = [...new Set(rows.map((r) => r.line.date))].sort()
+  const ruleDescription = (ruleId: string | undefined) => scenario?.rules.find((r) => r.id === ruleId)?.description ?? 'この変更点'
+
   return (
     <section className="rounded-lg border bg-card">
       <div className="border-b px-4 py-3">
         <h2 className="font-medium">日付ごとの出入り</h2>
         <p className="mt-1 text-xs text-muted-foreground">銀行が休みの日に当たるものは、前の営業日に寄せています。</p>
+        <p className="mt-1 text-xs text-muted-foreground">
+          {scenario
+            ? '行の右の「…」から、このパターンで外す・支払日を変えるを選べます（予定どおりの見通しは変わりません）。'
+            : '行を外したり支払日を変えたりするのは、パターンを選ぶか作ってから変えられます。'}
+        </p>
       </div>
       {dates.length === 0 ? (
         <p className="px-4 py-4 text-sm text-muted-foreground">見通しの期間に出入りはありません。</p>
       ) : (
         <div className="divide-y">
           {dates.map((date) => {
-            const dayLines = lines.filter((l) => l.date === date)
-            const net = dayLines.reduce((s, l) => s + l.amount, 0)
+            const dayRows = rows.filter((r) => r.line.date === date)
+            const net = dayRows.filter((r) => !r.excluded).reduce((s, r) => s + r.line.amount, 0)
             return (
               <div key={date} className="px-4 py-3">
                 <div className="mb-2 flex items-center justify-between gap-2">
@@ -588,23 +718,47 @@ function LinesSection({ lines }: { lines: ForecastLine[] }) {
                   <p className={cn('text-xs', net >= 0 ? 'text-success' : 'text-muted-foreground')}>この日の差し引き {signedYen(net)}</p>
                 </div>
                 <ul className="space-y-1.5">
-                  {dayLines.map((l, i) => (
-                    <li key={i} className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
-                      <span className={cn('rounded px-1.5 py-0.5 text-xs whitespace-nowrap', CATEGORY_CLASS[l.category])}>
+                  {dayRows.map(({ line: l, excluded }, i) => (
+                    <li key={i} className={cn('flex flex-wrap items-center gap-x-2 gap-y-1 text-sm', excluded && 'text-muted-foreground')}>
+                      <span className={cn('rounded px-1.5 py-0.5 text-xs whitespace-nowrap', excluded ? 'bg-secondary text-muted-foreground' : CATEGORY_CLASS[l.category])}>
                         {CATEGORY_LABEL[l.category]}
                       </span>
                       <span className={cn(
                         'rounded border px-1.5 py-0.5 text-xs whitespace-nowrap',
-                        l.status === 'estimate' ? 'border-dashed text-muted-foreground' : 'text-foreground'
+                        l.status === 'estimate' || excluded ? 'border-dashed text-muted-foreground' : 'text-foreground'
                       )}>
                         {l.status === 'estimate' ? '見込み' : '確定'}
                       </span>
-                      <span className="min-w-0 flex-1 break-words">
+                      <span className={cn('min-w-0 flex-1 break-words', excluded && 'line-through')}>
                         {l.href ? <Link href={l.href} className="hover:underline">{l.label}</Link> : l.label}
                       </span>
-                      <span className={cn('ml-auto shrink-0 font-medium', l.amount > 0 ? 'text-success' : 'text-foreground')}>
+                      {excluded && (
+                        <span className="rounded-full bg-secondary px-2 py-0.5 text-xs whitespace-nowrap">このパターンでは外す</span>
+                      )}
+                      {l.movedFrom && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-info-subtle px-2 py-0.5 text-xs whitespace-nowrap text-info">
+                          <CalendarClock size={12} />
+                          {shortDay(l.movedFrom)}から移動
+                        </span>
+                      )}
+                      <span className={cn(
+                        'ml-auto shrink-0 font-medium',
+                        excluded ? 'line-through' : l.amount > 0 ? 'text-success' : 'text-foreground'
+                      )}>
                         {signedYen(l.amount)}
                       </span>
+                      {scenario && l.ruleId ? (
+                        <UndoRuleButton
+                          title={`「${ruleDescription(l.ruleId)}」を消して元に戻します`}
+                          onUndo={() => onUndo(l.ruleId!, ruleDescription(l.ruleId))}
+                        />
+                      ) : scenario && l.source ? (
+                        <LineMenu
+                          label={l.label}
+                          onExclude={() => onEdit({ mode: 'exclude', line: l })}
+                          onMove={() => onEdit({ mode: 'move', line: l })}
+                        />
+                      ) : null}
                     </li>
                   ))}
                 </ul>

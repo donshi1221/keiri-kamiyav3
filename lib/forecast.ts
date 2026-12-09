@@ -12,6 +12,8 @@ import {
   clients,
   contractors,
   expenses,
+  forecastScenarioRules,
+  forecastScenarios,
   monthlyClientRecords,
   monthlyGlobalTasks,
   monthlyPayrollRecords,
@@ -21,6 +23,7 @@ import {
   payrollReimbursementItems,
 } from './schema'
 import {
+  FORECAST_BASE_SCENARIO_NAME,
   FORECAST_CLIENT_DEPOSIT_DAY,
   FORECAST_LOOKBACK_MONTHS,
   FORECAST_MILESTONE_DAYS,
@@ -34,12 +37,27 @@ import { TZ, nowJST } from './dates'
 import { clientLumpRowCondition, isBillingItemActiveForMonth, isPaymentActiveForMonth } from './monthly-records'
 import { isCoveredByLump, monthIndex, yearMonthOfIndex } from './lump-sum'
 import { PAYROLL_KIND_LABEL, isRecurringReimbursementDue, payrollAmountsOfRecipient, payrollAmountsOfRecord, payrollTransferAmount } from './payroll'
-import { addDays, computeForecast, dayOfMonthDate, milestoneDates, monthEndDate, toBusinessDay } from './forecast-calc'
+import {
+  addDays,
+  applyScenarioRules,
+  computeForecast,
+  dayOfMonthDate,
+  describeScenarioRule,
+  findScenarioRule,
+  milestoneDates,
+  monthEndDate,
+  toBusinessDay,
+} from './forecast-calc'
 import type {
   ForecastBalance,
   ForecastCategory,
+  ForecastCompareItem,
+  ForecastCompareResponse,
   ForecastLine,
   ForecastResponse,
+  ForecastResult,
+  ForecastScenario,
+  ForecastScenarioRule,
   ForecastStatus,
   ForecastVariableInput,
   PayrollKind,
@@ -48,6 +66,8 @@ import type {
 // 見通しの行をDBから組み立てる（残高の計算そのものは lib/forecast-calc）。
 // 金額の出し方は、各画面（ダッシュボード・月次生成）と同じ関数・同じ条件を使う。
 // ここで独自の判定を書くと「ダッシュボードでは払う予定なのに見通しには出ない」食い違いになるため。
+// DB は最初に1回だけ読み（loadForecastContext）、パターンごとの見通しは読んだものに変更点を当て直して作る
+// （パターンを比べるたびに N 回 DB を読まないため）。
 
 type YearMonth = { year: number; month: number }
 
@@ -89,9 +109,7 @@ export async function latestCashBalance(): Promise<ForecastBalance | null> {
 }
 
 // ─── クライアント入金 ─────────────────────────────
-// fromIdx は遡る月（開始月の FORECAST_LOOKBACK_MONTHS か月前）。遡った月は済んだ印の無い記録だけを拾い、
-// マスタからの見込みは作らない（過去の月に行が無いのは請求していないからで、見込みで足すと無い入出金を作ってしまう）。
-async function billingLines(fromIdx: number, startIdx: number, endIdx: number): Promise<ForecastLine[]> {
+async function loadBillingData(fromIdx: number, endIdx: number) {
   const [items, clientRows, records, lumpRows, billedExpenses, ownExpenses] = await Promise.all([
     db.select().from(clientBillingItems),
     db.select({ id: clients.id, name: clients.name }).from(clients),
@@ -117,7 +135,14 @@ async function billingLines(fromIdx: number, startIdx: number, endIdx: number): 
       .from(clientExpenses)
       .where(sql`${monthIndexSql(clientExpenses)} between ${fromIdx} and ${endIdx}`),
   ])
+  return { items, clientRows, records, lumpRows, billedExpenses, ownExpenses }
+}
+type BillingData = Awaited<ReturnType<typeof loadBillingData>>
 
+// fromIdx は遡る月（開始月の FORECAST_LOOKBACK_MONTHS か月前）。遡った月は済んだ印の無い記録だけを拾い、
+// マスタからの見込みは作らない（過去の月に行が無いのは請求していないからで、見込みで足すと無い入出金を作ってしまう）。
+function billingLines(data: BillingData, fromIdx: number, startIdx: number, endIdx: number): ForecastLine[] {
+  const { items, clientRows, records, lumpRows, billedExpenses, ownExpenses } = data
   const clientName = new Map(clientRows.map((c) => [c.id, c.name]))
   const lines: ForecastLine[] = []
 
@@ -177,6 +202,7 @@ async function billingLines(fromIdx: number, startIdx: number, endIdx: number): 
         amount: v.amount,
         status: v.status,
         href: dashboardHref(ym),
+        source: { target: 'billing', id: clientId },
       })
     }
   }
@@ -184,8 +210,7 @@ async function billingLines(fromIdx: number, startIdx: number, endIdx: number): 
 }
 
 // ─── 外注費（委託者への支払い）─────────────────────────────
-// 遡った月（fromIdx〜開始月の前月）は、支払済みの印が無い記録の行だけを拾う（見込みは作らない。理由は billingLines と同じ）。
-async function payoutLines(fromIdx: number, startIdx: number, endIdx: number): Promise<ForecastLine[]> {
+async function loadPayoutData(fromIdx: number, endIdx: number) {
   const [assignmentRows, items, records, lumpRows, payoutExpenses] = await Promise.all([
     db.select({
       id: assignments.id,
@@ -213,7 +238,13 @@ async function payoutLines(fromIdx: number, startIdx: number, endIdx: number): P
       .from(expenses)
       .where(sql`${monthIndexSql(expenses)} between ${fromIdx} and ${endIdx}`),
   ])
+  return { assignmentRows, items, records, lumpRows, payoutExpenses }
+}
+type PayoutData = Awaited<ReturnType<typeof loadPayoutData>>
 
+// 遡った月（fromIdx〜開始月の前月）は、支払済みの印が無い記録の行だけを拾う（見込みは作らない。理由は billingLines と同じ）。
+function payoutLines(data: PayoutData, fromIdx: number, startIdx: number, endIdx: number): ForecastLine[] {
+  const { assignmentRows, items, records, lumpRows, payoutExpenses } = data
   const lines: ForecastLine[] = []
   for (let idx = fromIdx; idx <= endIdx; idx++) {
     const ym = yearMonthOfIndex(idx)
@@ -273,7 +304,7 @@ async function payoutLines(fromIdx: number, startIdx: number, endIdx: number): P
       byContractor.set(a.contractor_id, { name: cur.name, amount: cur.amount + amount, status: mergeStatus(cur.status, status) })
     }
 
-    for (const v of byContractor.values()) {
+    for (const [contractorId, v] of byContractor) {
       lines.push({
         date,
         targetYear: ym.year,
@@ -283,6 +314,7 @@ async function payoutLines(fromIdx: number, startIdx: number, endIdx: number): P
         amount: -v.amount,
         status: v.status,
         href: dashboardHref(ym),
+        source: { target: 'payout', id: contractorId },
       })
     }
   }
@@ -292,20 +324,24 @@ async function payoutLines(fromIdx: number, startIdx: number, endIdx: number): P
 // ─── 給与・役員報酬と、そこから納める源泉所得税・住民税 ─────────────────────────────
 type PayrollEvent = {
   recordId: string | null
+  recipientId: string
   name: string
   kind: PayrollKind
   year: number
   month: number
   // 実際にお金が動く日。支払済みなら払った日、未払いなら予定日（寄せ済み）。源泉所得税の半期の振り分けに使う。
+  // パターンで日付を動かした給与は動かした後の日になる（だから源泉の納付の半期も動いた後の日で決まる）。
   payDate: string
   paid: boolean
   transfer: number
   incomeTax: number
   residentTax: number
   status: ForecastStatus
+  ruleId?: string
+  movedFrom?: string
 }
 
-async function payrollEvents(fromIdx: number, startIdx: number, endIdx: number): Promise<PayrollEvent[]> {
+async function loadPayrollData(fromIdx: number, endIdx: number) {
   const [recipients, records, reimbursements, recurring] = await Promise.all([
     db.select().from(payrollRecipients),
     db.select().from(monthlyPayrollRecords)
@@ -314,7 +350,12 @@ async function payrollEvents(fromIdx: number, startIdx: number, endIdx: number):
       .where(sql`${monthIndexSql(payrollReimbursementItems)} between ${fromIdx} and ${endIdx}`),
     db.select().from(payrollRecurringReimbursements),
   ])
+  return { recipients, records, reimbursements, recurring }
+}
+type PayrollData = Awaited<ReturnType<typeof loadPayrollData>>
 
+function payrollEvents(data: PayrollData, startIdx: number, endIdx: number): PayrollEvent[] {
+  const { recipients, records, reimbursements, recurring } = data
   const reimbursementOf = (recipientId: string, ym: YearMonth) =>
     reimbursements
       .filter((r) => r.recipient_id === recipientId && r.year === ym.year && r.month === ym.month)
@@ -336,6 +377,7 @@ async function payrollEvents(fromIdx: number, startIdx: number, endIdx: number):
     const amounts = payrollAmountsOfRecord(r)
     events.push({
       recordId: r.id,
+      recipientId: recipient.id,
       name: recipient.name,
       kind: recipient.kind,
       year: r.year,
@@ -358,6 +400,7 @@ async function payrollEvents(fromIdx: number, startIdx: number, endIdx: number):
       const amounts = payrollAmountsOfRecipient(p)
       events.push({
         recordId: null,
+        recipientId: p.id,
         name: p.name,
         kind: p.kind,
         year: ym.year,
@@ -372,6 +415,23 @@ async function payrollEvents(fromIdx: number, startIdx: number, endIdx: number):
     }
   }
   return events
+}
+
+// パターンの給与の変更点は、行にする前の給与の段階で当てる。源泉所得税・住民税をこのあと給与から作るので、
+// 外した給与の税は納めず（払わない給与から税は引かれない）、日付を動かした給与の源泉は動いた後の日の半期に回る。
+// 支払済みの給与には当てない（払ったお金は戻らず、その税も納める必要があるため）。
+function applyPayrollRules(events: PayrollEvent[], rules: ForecastScenarioRule[]): { events: PayrollEvent[]; excluded: PayrollEvent[] } {
+  if (rules.length === 0) return { events, excluded: [] }
+  const kept: PayrollEvent[] = []
+  const excluded: PayrollEvent[] = []
+  for (const e of events) {
+    const rule = e.paid ? null : findScenarioRule(rules, 'payroll', e.recipientId, e.year, e.month)
+    if (!rule) kept.push(e)
+    else if (rule.action === 'exclude') excluded.push({ ...e, ruleId: rule.id })
+    else if (rule.move_date) kept.push({ ...e, payDate: rule.move_date, movedFrom: e.payDate, ruleId: rule.id })
+    else kept.push(e)
+  }
+  return { events: kept, excluded }
 }
 
 // 遡った月の給与は記録の行だけ（payrollEvents は見込みを開始月以降にしか作らない）。fromIdx から拾う。
@@ -391,13 +451,17 @@ function payrollLines(events: PayrollEvent[], fromIdx: number, endIdx: number): 
       amount: -e.transfer,
       status: e.status,
       href: e.recordId ? `/payroll/${e.recordId}/slip` : dashboardHref(e),
+      source: { target: 'payroll' as const, id: e.recipientId },
+      ...(e.ruleId ? { ruleId: e.ruleId } : {}),
+      ...(e.movedFrom ? { movedFrom: e.movedFrom } : {}),
     }))
 }
 
-// 源泉所得税は納期の特例で半年分をまとめて納める。どの半期に入るかは「給与を実際に払った日」で決まるため、
-// 支払済みの給与の分も入れる（給与は払っても、税はまだ納めていない）。
-async function withholdingLines(events: PayrollEvent[], startDate: string, endDate: string, startIdx: number, endIdx: number): Promise<ForecastLine[]> {
-  const dues: { year: number; month: number; date: string; periodLabel: string }[] = []
+type WithholdingDue = { year: number; month: number; date: string; periodLabel: string }
+
+// 見通しの期間に入る源泉所得税の納付日（パターンに関係なく決まる）。
+function withholdingDues(startDate: string, endDate: string, startIdx: number, endIdx: number): WithholdingDue[] {
+  const dues: WithholdingDue[] = []
   const [startYear] = startDate.split('-').map(Number)
   const endYear = yearMonthOfIndex(endIdx).year
   for (let year = startYear; year <= endYear; year++) {
@@ -408,11 +472,14 @@ async function withholdingLines(events: PayrollEvent[], startDate: string, endDa
       dues.push({ year, month: s.month, date, periodLabel: s.periodLabel })
     }
   }
-  if (dues.length === 0) return []
+  return dues
+}
 
-  const tasks = await db.select().from(monthlyGlobalTasks)
-    .where(inArray(sql`${monthIndexSql(monthlyGlobalTasks)}`, dues.map((d) => monthIndex(d.year, d.month))))
+type GlobalTaskRow = typeof monthlyGlobalTasks.$inferSelect
 
+// 源泉所得税は納期の特例で半年分をまとめて納める。どの半期に入るかは「給与を実際に払った日」で決まるため、
+// 支払済みの給与の分も入れる（給与は払っても、税はまだ納めていない）。
+function withholdingLines(events: PayrollEvent[], dues: WithholdingDue[], tasks: GlobalTaskRow[]): ForecastLine[] {
   const lines: ForecastLine[] = []
   for (const due of dues) {
     if (tasks.some((t) => t.year === due.year && t.month === due.month && t.withholding_confirmed_at)) continue
@@ -486,10 +553,12 @@ async function fixedItemData(fromIdx: number, toIdx: number) {
   ])
   const monthAmount = (itemId: string, ym: YearMonth) =>
     amounts.find((a) => a.item_id === itemId && a.year === ym.year && a.month === ym.month)?.amount ?? null
-  return { items: items.filter((it) => it.active), monthAmount }
+  // 止めた行も、パターンの変更点の名前を出すために allItems に残す。
+  return { items: items.filter((it) => it.active), allItems: items, monthAmount }
 }
+type FixedData = Awaited<ReturnType<typeof fixedItemData>>
 
-function fixedLines(data: Awaited<ReturnType<typeof fixedItemData>>, startIdx: number, endIdx: number): ForecastLine[] {
+function fixedLines(data: FixedData, startIdx: number, endIdx: number): ForecastLine[] {
   const lines: ForecastLine[] = []
   for (let idx = startIdx; idx <= endIdx; idx++) {
     const ym = yearMonthOfIndex(idx)
@@ -507,6 +576,7 @@ function fixedLines(data: Awaited<ReturnType<typeof fixedItemData>>, startIdx: n
         label: item.name,
         amount: item.direction === 'in' ? amount : -amount,
         status: item.variable && confirmedAmount == null ? 'estimate' : 'confirmed',
+        source: { target: 'fixed', id: item.id },
       })
     }
   }
@@ -514,7 +584,7 @@ function fixedLines(data: Awaited<ReturnType<typeof fixedItemData>>, startIdx: n
 }
 
 // 毎月変わる出入りの入力欄（今月・来月）。
-function variableInputs(data: Awaited<ReturnType<typeof fixedItemData>>, months: YearMonth[]): ForecastVariableInput[] {
+function variableInputs(data: FixedData, months: YearMonth[]): ForecastVariableInput[] {
   return months.flatMap((ym) =>
     data.items
       .filter((item) => item.variable && isFixedItemInMonth(item, monthIndex(ym.year, ym.month)))
@@ -533,6 +603,7 @@ function variableInputs(data: Awaited<ReturnType<typeof fixedItemData>>, months:
 // 日付が開始日以前なのに済んだ印が無い行。出金は「まだ払っていない＝これから払う」とみなして開始日の翌日に数える
 // （必要額を少なく見せないため）。入金は入っていないかもしれないので数えない（固い側に倒す）。
 // 印を持たない行（決まった出入り・税）は、開始日以前なら残高に入っている扱いで落とす。
+// 寄せた行も source は残す（前月の未払いの給与をパターンで外す・動かすことがあるため）。
 function settlePastLines(raw: ForecastLine[], startDate: string): { lines: ForecastLine[]; warnings: string[] } {
   const lines: ForecastLine[] = []
   const warnings: string[] = []
@@ -555,13 +626,22 @@ function settlePastLines(raw: ForecastLine[], startDate: string): { lines: Forec
 
 const CATEGORY_ORDER: ForecastCategory[] = ['billing', 'fixed', 'payroll', 'payout', 'withholding', 'resident_tax']
 
-export async function buildForecast(): Promise<ForecastResponse> {
+function sortLines(lines: ForecastLine[]): ForecastLine[] {
+  return lines.sort((a, b) =>
+    a.date !== b.date ? (a.date < b.date ? -1 : 1)
+    : a.category !== b.category ? CATEGORY_ORDER.indexOf(a.category) - CATEGORY_ORDER.indexOf(b.category)
+    : a.label.localeCompare(b.label, 'ja')
+  )
+}
+
+// ─── DB を1回読んで、パターンごとに当て直す ─────────────────────────────
+type ScenarioRow = typeof forecastScenarios.$inferSelect
+
+type ForecastContext = NonNullable<Awaited<ReturnType<typeof loadForecastContext>>>
+
+async function loadForecastContext() {
   const balance = await latestCashBalance()
-  const empty: ForecastResponse = {
-    balance: null, endDate: null, lines: [], warnings: [], months: [], variables: [],
-    milestones: [], monthEnds: [], points: [], firstShortDate: null,
-  }
-  if (!balance) return empty
+  if (!balance) return null
 
   const startDate = balance.as_of
   const startIdx = indexOfMonthDate(startDate)
@@ -577,48 +657,169 @@ export async function buildForecast(): Promise<ForecastResponse> {
   const today = nowJST()
   const todayIdx = monthIndex(today.getFullYear(), today.getMonth() + 1)
   const variableMonths = [yearMonthOfIndex(todayIdx), yearMonthOfIndex(todayIdx + 1)]
+  const dues = withholdingDues(startDate, endDate, startIdx, endIdx)
 
   // 給与は、源泉所得税の半期（最大で開始月の6か月前から）と住民税（開始月の前月の給与の分）の材料にもなるため、
   // 見通しの期間より前の月の記録も読む。期間より前の月の未払いの給与そのものは出さない（期間内の月だけ）。
-  const [billing, payout, events, fixedData] = await Promise.all([
-    billingLines(lookbackIdx, startIdx, endIdx),
-    payoutLines(lookbackIdx, startIdx, endIdx),
-    payrollEvents(startIdx - 7, startIdx, endIdx),
+  const [billing, payout, payroll, fixedData, tasks, scenarios, rules] = await Promise.all([
+    loadBillingData(lookbackIdx, endIdx),
+    loadPayoutData(lookbackIdx, endIdx),
+    loadPayrollData(startIdx - 7, endIdx),
     fixedItemData(Math.min(startIdx, todayIdx), Math.max(endIdx, todayIdx + 1)),
+    dues.length === 0
+      ? Promise.resolve([] as GlobalTaskRow[])
+      : db.select().from(monthlyGlobalTasks)
+          .where(inArray(sql`${monthIndexSql(monthlyGlobalTasks)}`, dues.map((d) => monthIndex(d.year, d.month)))),
+    db.select().from(forecastScenarios).orderBy(asc(forecastScenarios.sort_order), asc(forecastScenarios.created_at)),
+    // 重なるルールは新しい方を優先する（findScenarioRule）ため、作った順に並べておく。
+    db.select().from(forecastScenarioRules).orderBy(asc(forecastScenarioRules.created_at)),
   ])
-  const withholding = await withholdingLines(events, startDate, endDate, startIdx, endIdx)
 
-  const raw = [
-    ...billing,
-    ...payout,
-    ...payrollLines(events, lookbackIdx, endIdx),
-    ...withholding,
-    ...residentTaxLines(events, startDate, endDate),
+  // パターンに関係なく決まる行と給与は先に1回だけ作る。
+  const baseLines = [
+    ...billingLines(billing, lookbackIdx, startIdx, endIdx),
+    ...payoutLines(payout, lookbackIdx, startIdx, endIdx),
     ...fixedLines(fixedData, startIdx, endIdx),
   ]
-  const { lines, warnings } = settlePastLines(raw, startDate)
-  lines.sort((a, b) =>
-    a.date !== b.date ? (a.date < b.date ? -1 : 1)
-    : a.category !== b.category ? CATEGORY_ORDER.indexOf(a.category) - CATEGORY_ORDER.indexOf(b.category)
-    : a.label.localeCompare(b.label, 'ja')
-  )
-
-  const result = computeForecast({
-    startBalance: balance.amount,
-    startDate,
-    endDate,
-    lines,
-    marks: milestoneDates(startDate, endDate, months, FORECAST_MILESTONE_DAYS),
-    months,
-  })
+  const events = payrollEvents(payroll, startIdx, endIdx)
 
   return {
-    ...result,
-    balance,
-    endDate,
-    lines,
-    warnings,
-    months,
-    variables: variableInputs(fixedData, variableMonths),
+    balance, startDate, startIdx, endIdx, lookbackIdx, months, endDate, variableMonths,
+    marks: milestoneDates(startDate, endDate, months, FORECAST_MILESTONE_DAYS),
+    billing, payout, payroll, fixedData, dues, tasks, baseLines, events,
+    scenarios: scenarios as ScenarioRow[],
+    rules: rules as ForecastScenarioRule[],
   }
+}
+
+// 1つのパターン（rules が空なら予定どおり）の見通し。
+function forecastFor(ctx: ForecastContext, rules: ForecastScenarioRule[]): {
+  lines: ForecastLine[]
+  excludedLines: ForecastLine[]
+  warnings: string[]
+  result: ForecastResult
+} {
+  const payrollRules = rules.filter((r) => r.target === 'payroll')
+  const otherRules = rules.filter((r) => r.target !== 'payroll')
+
+  const { events, excluded } = applyPayrollRules(ctx.events, payrollRules)
+  const applied = applyScenarioRules(ctx.baseLines, otherRules)
+
+  // 変更点は、前月の未払いを開始日の翌日に寄せる前に当てる。外すと決めた行に「支払済みの印が無い」の注意を
+  // 出しても仕方がなく、日付を動かした行はその日で数えたいため（動かした先が開始日以前なら、寄せに任せる）。
+  const raw = [
+    ...applied.lines,
+    ...payrollLines(events, ctx.lookbackIdx, ctx.endIdx),
+    ...withholdingLines(events, ctx.dues, ctx.tasks),
+    ...residentTaxLines(events, ctx.startDate, ctx.endDate),
+  ]
+  const { lines, warnings } = settlePastLines(raw, ctx.startDate)
+  // 外した行も、外さなかったら出ていた日に並べる（開始日以前の行は同じ寄せに通す。注意文は出さない）。
+  const excludedLines = settlePastLines(
+    [...applied.excludedLines, ...payrollLines(excluded, ctx.lookbackIdx, ctx.endIdx)],
+    ctx.startDate,
+  ).lines
+
+  const result = computeForecast({
+    startBalance: ctx.balance.amount,
+    startDate: ctx.startDate,
+    endDate: ctx.endDate,
+    lines,
+    marks: ctx.marks,
+    months: ctx.months,
+  })
+  return { lines: sortLines(lines), excludedLines: sortLines(excludedLines), warnings, result }
+}
+
+// 変更点に出す相手の名前と、入金か出金か（「◯/◯ に受け取る／払う」の言い分けに使う）。
+function ruleTarget(ctx: ForecastContext, rule: ForecastScenarioRule): { label: string; direction: 'in' | 'out' } {
+  switch (rule.target) {
+    case 'billing': {
+      const name = ctx.billing.clientRows.find((c) => c.id === rule.target_id)?.name
+      return { label: `入金 ${name ?? '（見つからないクライアント）'}`, direction: 'in' }
+    }
+    case 'payout': {
+      const name = ctx.payout.assignmentRows.find((a) => a.contractor_id === rule.target_id)?.contractor_name
+      return { label: `外注費 ${name ?? '（見つからない委託者）'}`, direction: 'out' }
+    }
+    case 'payroll': {
+      const p = ctx.payroll.recipients.find((r) => r.id === rule.target_id)
+      return { label: p ? `${PAYROLL_KIND_LABEL[p.kind]} ${p.name}` : '給与（見つからない受取人）', direction: 'out' }
+    }
+    case 'fixed': {
+      const item = ctx.fixedData.allItems.find((it) => it.id === rule.target_id)
+      return { label: item?.name ?? '（見つからない決まった出入り）', direction: item?.direction ?? 'out' }
+    }
+  }
+}
+
+function scenarioViews(ctx: ForecastContext): ForecastScenario[] {
+  return ctx.scenarios.map((s) => ({
+    ...s,
+    rules: ctx.rules
+      .filter((r) => r.scenario_id === s.id)
+      .map((r) => {
+        const t = ruleTarget(ctx, r)
+        return { ...r, description: describeScenarioRule(r, t.label, t.direction) }
+      }),
+  }))
+}
+
+function rulesOf(ctx: ForecastContext, scenarioId: string | null): ForecastScenarioRule[] {
+  return scenarioId ? ctx.rules.filter((r) => r.scenario_id === scenarioId) : []
+}
+
+function responseOf(ctx: ForecastContext, scenarioId: string | null): ForecastResponse {
+  const out = forecastFor(ctx, rulesOf(ctx, scenarioId))
+  return {
+    ...out.result,
+    balance: ctx.balance,
+    endDate: ctx.endDate,
+    lines: out.lines,
+    warnings: out.warnings,
+    months: ctx.months,
+    variables: variableInputs(ctx.fixedData, ctx.variableMonths),
+    scenarioId,
+    excludedLines: out.excludedLines,
+    scenarios: scenarioViews(ctx),
+  }
+}
+
+function compareOf(ctx: ForecastContext): ForecastCompareResponse {
+  const items: ForecastCompareItem[] = [
+    { id: null, name: FORECAST_BASE_SCENARIO_NAME },
+    ...ctx.scenarios.map((s) => ({ id: s.id, name: s.name })),
+  ].map(({ id, name }) => {
+    const { result } = forecastFor(ctx, rulesOf(ctx, id))
+    return { id, name, monthEnds: result.monthEnds, firstShortDate: result.firstShortDate, points: result.points }
+  })
+  return { startDate: ctx.startDate, endDate: ctx.endDate, marks: ctx.marks, items }
+}
+
+const EMPTY_RESPONSE: ForecastResponse = {
+  balance: null, endDate: null, lines: [], warnings: [], months: [], variables: [],
+  milestones: [], monthEnds: [], points: [], firstShortDate: null,
+  scenarioId: null, excludedLines: [], scenarios: [],
+}
+const EMPTY_COMPARE: ForecastCompareResponse = { startDate: null, endDate: null, marks: [], items: [] }
+
+// scenarioId が無い・見つからないときは「予定どおり」（消したパターンの URL を開いても見通しは出せるように）。
+export async function buildForecast(scenarioId: string | null = null): Promise<ForecastResponse> {
+  const ctx = await loadForecastContext()
+  if (!ctx) return EMPTY_RESPONSE
+  const found = scenarioId && ctx.scenarios.some((s) => s.id === scenarioId) ? scenarioId : null
+  return responseOf(ctx, found)
+}
+
+// 予定どおり＋保存した全パターンの、比べる表とグラフ用の結果。
+export async function buildForecastComparison(): Promise<ForecastCompareResponse> {
+  const ctx = await loadForecastContext()
+  return ctx ? compareOf(ctx) : EMPTY_COMPARE
+}
+
+// 毎月の控え用。予定どおりの見通しと全パターンの比べを、DB を1回読んで作る。
+export async function buildForecastWithComparison(): Promise<{ forecast: ForecastResponse; compare: ForecastCompareResponse }> {
+  const ctx = await loadForecastContext()
+  if (!ctx) return { forecast: EMPTY_RESPONSE, compare: EMPTY_COMPARE }
+  return { forecast: responseOf(ctx, null), compare: compareOf(ctx) }
 }

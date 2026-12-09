@@ -375,6 +375,18 @@ export const CASHFLOW_DIRECTIONS = ['in', 'out'] as const
 // 銀行残高をどこから入れたか（cash_balance_snapshots.source）。
 export const CASH_BALANCE_SOURCES = ['manual', 'moneyforward'] as const
 
+// 見通しのパターン（forecast_scenarios）を保存できる数。「予定どおり」は数えない。
+// 比べる表とグラフの線が見分けられる数に抑えるため（線の色・線の種類も4つ分だけ用意している）。
+export const FORECAST_MAX_SCENARIOS = 4
+
+// パターンを選んでいないとき（変更点なし）の呼び名。比べる表・グラフ・切り替えのチップで同じ名前を使う。
+export const FORECAST_BASE_SCENARIO_NAME = '予定どおり'
+
+// パターンの変更点が当たる行の種類（forecast_scenario_rules.target）と、やること（action）。
+// 源泉所得税・住民税は給与に連動させるので、変更点の対象にはしない（lib/forecast）。
+export const FORECAST_RULE_TARGETS = ['billing', 'payout', 'payroll', 'fixed'] as const
+export const FORECAST_RULE_ACTIONS = ['exclude', 'move'] as const
+
 // ─── マスタ画面の「アサインを追加」を開くURLのクエリ名 ─────────────────────────
 // 請求書チェックの「担当を追加」ボタン（送る側）とマスタ画面（受ける側）で同じ名前を使うために1か所に置く。
 export const MASTER_ADD_ASSIGNMENT_PARAMS = { flag: 'add_assignment', contractor: 'contractor', client: 'client' } as const
