@@ -1,0 +1,26 @@
+import { serverError } from '@/lib/api-error'
+import { db } from '@/lib/db'
+import { forecastSnapshots } from '@/lib/schema'
+import { buildForecast } from '@/lib/forecast'
+import { nowJST } from '@/lib/dates'
+
+// 今月の見通しの控えを残す（画面を開いたときに呼ぶ）。月に1件だけで、すでにあれば何もしない
+// （月の最初に見た見通しを、月末の実際の残高と比べるための控えなので、後から上書きしない）。
+export async function POST() {
+  try {
+    const forecast = await buildForecast()
+    if (!forecast.balance) return Response.json({ saved: false })
+    const today = nowJST()
+    const { balance, ...payload } = forecast
+    const inserted = await db.insert(forecastSnapshots).values({
+      year: today.getFullYear(),
+      month: today.getMonth() + 1,
+      balance_as_of: balance.as_of,
+      balance_amount: balance.amount,
+      payload: { ...payload, balance_source: balance.source },
+    }).onConflictDoNothing().returning({ id: forecastSnapshots.id })
+    return Response.json({ saved: inserted.length > 0 })
+  } catch (err) {
+    return serverError(err, 'forecast/snapshots')
+  }
+}

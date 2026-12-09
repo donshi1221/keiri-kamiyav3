@@ -15,6 +15,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import ErrorToast from '@/app/components/error-toast'
 import { FormDialog } from '@/app/components/form-dialog'
+import MasterFixedItems from '@/app/components/master-fixed-items'
 import { ChevronRight, Plus, Trash2 } from 'lucide-react'
 import type { Contractor, Client, Assignment, ClientBillingItem, PayrollRecipient } from '@/lib/schema'
 import type { ContractPeriod, ContractPeriodSummary, GoogleDriveStatus, PayrollKind, RecurringReimbursementWithRecipient } from '@/lib/ui-types'
@@ -160,7 +161,7 @@ async function readErrorMessage(res: Response, fallback: string) {
 // ─────────────────────────────────────────────
 export default function MasterPage() {
   const router = useRouter()
-  const [tab, setTab] = useState<'contractor' | 'client'>('contractor')
+  const [tab, setTab] = useState<'contractor' | 'client' | 'fixed'>('contractor')
   const [contractors, setContractors] = useState<Contractor[]>([])
   const [clients, setClients] = useState<ClientWithItems[]>([])
   const [assignments, setAssignments] = useState<AssignmentWithRelations[]>([])
@@ -223,13 +224,13 @@ export default function MasterPage() {
 
       <h1 className="text-xl font-bold">マスタ管理</h1>
       <div className="flex gap-2 border-b">
-        {(['contractor', 'client'] as const).map((t) => (
+        {(['contractor', 'client', 'fixed'] as const).map((t) => (
           <button
             key={t}
             onClick={() => setTab(t)}
             className={`inline-flex min-h-11 items-end justify-center pb-2 px-3 text-sm border-b-2 transition-colors md:min-h-0 md:px-1 ${tab === t ? 'border-primary text-foreground font-medium' : 'border-transparent text-muted-foreground hover:text-foreground'}`}
           >
-            {t === 'contractor' ? '委託者' : 'クライアント'}
+            {t === 'contractor' ? '委託者' : t === 'client' ? 'クライアント' : '決まった出入り'}
           </button>
         ))}
       </div>
@@ -244,6 +245,8 @@ export default function MasterPage() {
           {tab === 'client' && (
             <ClientTab clients={clients} contractors={contractors} assignments={assignments} onRefresh={load} onError={showError} />
           )}
+          {/* 見通し（/forecast）に足し引きする出入り。中身は大きいマスタ画面から分けて別ファイルに置く。 */}
+          {tab === 'fixed' && <MasterFixedItems onError={showError} />}
         </>
       )}
 

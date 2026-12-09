@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import {
+  CASHFLOW_DIRECTIONS,
   EXPENSE_ITEM_AMOUNT_MAX,
   EXPENSE_ITEM_KINDS,
   EXPENSE_ITEM_NOTE_MAX_LENGTH,
@@ -512,6 +513,54 @@ export const advanceBillingCreateSchema = advanceBillingQuerySchema.extend({
 export const prevMonthRowCreateSchema = z.object({
   kind: z.enum(['client', 'assignment'], { message: '作る行の種類の指定が不正です' }),
   id: z.uuid({ message: '対象の指定が不正です' }),
+})
+
+// ─── 見通し（資金繰り）─────────────────────────────
+const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, { message: '日付はYYYY-MM-DD形式で入力してください' })
+
+// 銀行残高の手入力。残高は借越でマイナスになりうるので moneyInt（0以上）は使わない。
+export const cashBalanceCreateSchema = z.object({
+  as_of: isoDate,
+  amount: z.coerce
+    .number({ message: '残高には数値を入力してください' })
+    .refine((n) => Number.isFinite(n), { message: '残高には数値を入力してください' })
+    .transform((n) => Math.round(n))
+    .refine((n) => Math.abs(n) <= INT4_MAX, { message: '残高が大きすぎます' }),
+  memo: optionalTrimmedText.optional(),
+})
+
+// 決まった出入りの月（'YYYY-MM'）。画面の月の入力欄の値をそのまま受け、保存時に1日を付ける。
+const yearMonthField = z.string().regex(/^\d{4}-\d{2}$/, { message: '月はYYYY-MM形式で入力してください' })
+
+// 決まった出入り。金額は向き（direction）と分けて正の数で持つ。終了月より前に開始月が来るかは
+// 両方そろって初めて分かるため API 側で確かめる（ここで .refine() を使うと .partial() が呼べなくなるため）。
+export const fixedItemCreateSchema = z.object({
+  name: z.string().trim().min(1, { message: '名前は必須です' }),
+  direction: z.enum(CASHFLOW_DIRECTIONS, { message: '入金か出金かを選んでください' }),
+  amount: moneyInt.refine((n) => n <= INT4_MAX, { message: '金額が大きすぎます' }),
+  day: z.coerce
+    .number({ message: '日にちは1〜31で入力してください' })
+    .int({ message: '日にちは1〜31で入力してください' })
+    .min(1, { message: '日にちは1〜31で入力してください' })
+    .max(31, { message: '日にちは1〜31で入力してください' }),
+  start_month: yearMonthField,
+  end_month: z.preprocess((v) => (v === '' || v === undefined ? null : v), yearMonthField.nullable()).optional(),
+  one_time: z.boolean().optional(),
+  variable: z.boolean().optional(),
+  active: z.boolean().optional(),
+  sort_order: z.coerce.number().int().min(0).optional(),
+  memo: optionalTrimmedText.optional(),
+})
+export const fixedItemPatchSchema = fixedItemCreateSchema.partial()
+
+// 毎月変わる出入りの、その月の確定額。
+export const monthAmountKeySchema = z.object({
+  item_id: z.uuid({ message: '出入りの指定が不正です' }),
+  year: z.coerce.number().int().min(2000).max(3000),
+  month: z.coerce.number().int().min(1).max(12),
+})
+export const monthAmountPutSchema = monthAmountKeySchema.extend({
+  amount: moneyInt.refine((n) => n <= INT4_MAX, { message: '金額が大きすぎます' }),
 })
 
 type ParseResult<T> = { ok: true; data: T } | { ok: false; message: string }

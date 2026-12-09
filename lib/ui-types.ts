@@ -930,3 +930,92 @@ export interface GoogleDriveStatus {
   connected: boolean
   updatedAt: string | null
 }
+
+// ─── 見通し（資金繰り。lib/forecast・lib/forecast-calc・app/forecast）─────────────────────────────
+// 1行の出どころ。画面の印（請求／外注／給与／源泉／住民税／決まった出入り）と、元の画面へのリンクの決め方に使う。
+export type ForecastCategory = 'billing' | 'payout' | 'payroll' | 'withholding' | 'resident_tax' | 'fixed'
+
+// confirmed＝記録や確定額がある金額 / estimate＝マスタや見込み額から出した金額（変わりうる）。
+export type ForecastStatus = 'confirmed' | 'estimate'
+
+// 見通しの1行。date は実際にお金が動く日（銀行休業日の寄せを済ませた日）、target は何月分か。
+// amount は入金が＋、出金が−。
+export interface ForecastLine {
+  date: string
+  targetYear: number
+  targetMonth: number
+  category: ForecastCategory
+  label: string
+  amount: number
+  status: ForecastStatus
+  href?: string
+}
+
+// 節目ごとに入れる額。add は「前の節目までの不足はちょうど埋めた前提で、この節目までに新しく入れる額」。
+// lowestDate は開始日〜この節目のうち残高が一番低い日。shortDate は、入れる額があって
+// 節目の間の日に一番足りなくなるときだけ、その日（節目と同じ日・入れる額が無いときは null）。
+// cumulative はここまでに入れる額の合計、balanceAfter は入れたあとのその日の残高。
+export interface ForecastMilestone {
+  date: string
+  add: number
+  lowestDate: string
+  shortDate: string | null
+  cumulative: number
+  balanceAfter: number
+}
+
+// 月末ごとの「その月末までに入れる合計」。
+export interface ForecastMonthEnd {
+  year: number
+  month: number
+  date: string
+  total: number
+  balanceAfter: number
+}
+
+// 何も入れなかった場合の、日ごとの残高（その日の出入りを済ませたあと）。グラフに使う。
+export interface ForecastPoint {
+  date: string
+  balance: number
+}
+
+// 計算の結果（lib/forecast-calc の computeForecast）。
+export interface ForecastResult {
+  milestones: ForecastMilestone[]
+  monthEnds: ForecastMonthEnd[]
+  points: ForecastPoint[]
+  // 何も入れなかった場合に、最初に残高がマイナスになる日。足りなくならなければ null。
+  firstShortDate: string | null
+}
+
+// 見通しの起点にする銀行残高。
+export interface ForecastBalance {
+  id: string
+  as_of: string
+  amount: number
+  source: 'manual' | 'moneyforward'
+  memo: string | null
+  created_at: string
+}
+
+// 毎月変わる出入りの、その月の入力欄。amount が null なら確定額が無く、estimate（見込み額）で見通している。
+export interface ForecastVariableInput {
+  item_id: string
+  name: string
+  direction: 'in' | 'out'
+  year: number
+  month: number
+  amount: number | null
+  estimate: number
+}
+
+// GET /api/forecast の応答。残高が1件も無いときは balance が null で、ほかは空になる。
+export interface ForecastResponse extends ForecastResult {
+  balance: ForecastBalance | null
+  // 見通しの終わりの日（最後の月の月末）。
+  endDate: string | null
+  lines: ForecastLine[]
+  warnings: string[]
+  months: { year: number; month: number }[]
+  variables: ForecastVariableInput[]
+}

@@ -2,6 +2,7 @@ import { db } from './db'
 import { assignments, clientBillingItems, expenses, monthlyRecords, monthlyClientRecords, monthlyGlobalTasks, payrollRecipients, monthlyPayrollRecords, payrollRecurringReimbursements, payrollReimbursementItems } from './schema'
 import { and, eq, gt, inArray, isNotNull, isNull, notExists, or } from 'drizzle-orm'
 import { isCoveredByLump } from './lump-sum'
+import { isRecurringReimbursementDue } from './payroll'
 
 // クライアント請求の「自分の月以外の月をまかなう行（まとめ行・先取り行）」を選ぶ SQL 条件。
 // lib/lump-sum の isLumpRow と同じ判定の SQL 版（lump-sum は画面からも読むため drizzle を持ち込めない）。
@@ -205,14 +206,15 @@ export async function generateMonthlyRecords(year: number, month: number) {
       amount: payrollRecurringReimbursements.amount,
       start_year: payrollRecurringReimbursements.start_year,
       start_month: payrollRecurringReimbursements.start_month,
+      active: payrollRecurringReimbursements.active,
+      recipient_active: payrollRecipients.active,
     })
     .from(payrollRecurringReimbursements)
     .innerJoin(payrollRecipients, eq(payrollRecurringReimbursements.recipient_id, payrollRecipients.id))
     .where(and(eq(payrollRecurringReimbursements.active, true), eq(payrollRecipients.active, true)))
 
-  // 年月の大小は「年×12＋月」の通し番号にして比べる（年をまたぐ比較を場合分けせずに済む）。
-  const targetIndex = year * 12 + month
-  const dueRecurring = activeRecurring.filter((r) => r.start_year * 12 + r.start_month <= targetIndex)
+  // 有効かどうかは SQL でも絞っているが、見通し（lib/forecast）と同じ判定関数を通して、条件の正本を1か所に保つ。
+  const dueRecurring = activeRecurring.filter((r) => isRecurringReimbursementDue(r, r.recipient_active, year, month))
 
   if (dueRecurring.length > 0) {
     // item_date（実際に立て替えた日）は定額設定には無いので null。日付が要る立替は手入力の行で足す。

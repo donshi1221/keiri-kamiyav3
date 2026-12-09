@@ -83,6 +83,19 @@ export function payrollReimbursementTotalsByRecipient(
   return totals
 }
 
+// 毎月の定額立替（payroll_recurring_reimbursements）をその月の明細にするか。
+// 定額設定と対象者がどちらも有効で、開始月以降の月だけ（登録した瞬間に過去の月まで振込額が増えないように）。
+// 月次生成（lib/monthly-records）と、まだ生成されていない月を見込む見通し（lib/forecast）で同じ判定を使うため、ここ1か所に置く。
+export function isRecurringReimbursementDue(
+  r: { active: boolean; start_year: number; start_month: number },
+  recipientActive: boolean,
+  year: number,
+  month: number
+): boolean {
+  // 年月の大小は「年×12＋月」の通し番号にして比べる（年をまたぐ比較を場合分けせずに済む）。
+  return r.active && recipientActive && r.start_year * 12 + r.start_month <= year * 12 + month
+}
+
 export const PAYROLL_KIND_LABEL: Record<PayrollKind, string> = {
   executive: '役員報酬',
   employee: '給与',

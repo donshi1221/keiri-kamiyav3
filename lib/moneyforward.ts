@@ -2,12 +2,13 @@ import { db } from './db'
 import { moneyforwardTokens } from './schema'
 import { eq } from 'drizzle-orm'
 import { encryptSecret, decryptSecret } from './crypto'
-import { MF_EXPENSE_ACCOUNTS } from './config'
+import { MF_CASH_ACCOUNTS, MF_EXPENSE_ACCOUNTS } from './config'
 
 const MF_AUTH_URL = 'https://api.biz.moneyforward.com/authorize'
 const MF_TOKEN_URL = 'https://api.biz.moneyforward.com/token'
 const MF_API_BASE = 'https://api-accounting.moneyforward.com/api/v3'
 const MF_TRIAL_BALANCE_PATH = '/reports/trial_balance_pl'
+const MF_TRIAL_BALANCE_BS_PATH = '/reports/trial_balance_bs'
 const MF_SCOPES = [
   'mfc/accounting/accounts.read',
   'mfc/accounting/report.read',
@@ -124,6 +125,7 @@ type TrialBalanceRow = {
   rows?: TrialBalanceRow[]
   debit_amount?: number | string
   credit_amount?: number | string
+  closing_balance?: number | string
 }
 
 type TrialBalanceResponse = {
@@ -206,4 +208,43 @@ export async function fetchMFExpenses(year: number, month: number): Promise<numb
     if (!keys.some((key) => MF_EXPENSE_ACCOUNTS.includes(key))) return total
     return total + getCurrentPeriodExpense(row, columns)
   }, 0)
+}
+
+// 貸借対照表の行から「期末残高」（期間の終わりの時点の残高）を読む。
+// 損益の当期発生額（getCurrentPeriodExpense）と違い、残高は借方−貸方の発生額では出せないため、期末残高の列をそのまま使う。
+// 列の名前が見つからないときに0円として扱うと「残高0円」と誤って保存されるので、読めなかったことにする。
+function getClosingBalance(row: TrialBalanceRow, columns: string[]): number {
+  if (row.closing_balance !== undefined) return numberValue(row.closing_balance)
+  const index = columns.indexOf('closing_balance')
+  if (!Array.isArray(row.values) || index < 0) {
+    throw new Error('MF API trial balance response has no closing_balance column')
+  }
+  return numberValue(row.values[index])
+}
+
+// 指定日（asOf, 'YYYY-MM-DD'）の銀行残高を、MFの残高試算表（貸借対照表）の期末残高から読む。
+// MF_CASH_ACCOUNTS の科目の合計。MFに記帳済みの取引までしか入らない点は画面で断る。
+// 期間の始まりをその月の1日にしているのは、期末残高は期間の長さに関係なく同じで、
+// 会計年度をまたぐ期間を渡して断られるのを避けるため。
+export async function fetchMFCashBalance(asOf: string): Promise<number> {
+  const accessToken = await getValidAccessToken()
+  if (!accessToken) throw new Error('MF_NOT_CONNECTED')
+
+  const params = new URLSearchParams({ start_date: `${asOf.slice(0, 7)}-01`, end_date: asOf })
+  if (process.env.MF_OFFICE_ID) params.set('office_id', process.env.MF_OFFICE_ID)
+  const res = await fetch(`${MF_API_BASE}${MF_TRIAL_BALANCE_BS_PATH}?${params}`, {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      Accept: 'application/json',
+    },
+    signal: AbortSignal.timeout(MF_FETCH_TIMEOUT_MS),
+  })
+  if (!res.ok) throw new Error(`MF API error: ${res.status}`)
+
+  const data = await res.json() as TrialBalanceResponse
+  const { columns, rows } = getTrialBalanceRows(data)
+  const cashRows = rows.filter((row) => getAccountKeys(row).some((key) => MF_CASH_ACCOUNTS.includes(key)))
+  // 科目が1つも見つからないのに0円で保存すると、見通し全体が「残高0円から」になってしまう。
+  if (cashRows.length === 0) throw new Error('MF API trial balance response has no cash account rows')
+  return cashRows.reduce((total, row) => total + getClosingBalance(row, columns), 0)
 }

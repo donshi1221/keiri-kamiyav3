@@ -4,12 +4,12 @@ import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
 import { cn } from '@/lib/utils'
 import { nowJST } from '@/lib/dates'
-import { LayoutDashboard, CalendarClock, ReceiptText, Wallet, Users, BookText, LogOut, Download } from 'lucide-react'
+import { LayoutDashboard, CalendarClock, ReceiptText, Wallet, ChartLine, Users, BookText, LogOut, Download } from 'lucide-react'
 
 // 「先月」の遷移先は表示時点の年月に依存するため、リンク一覧は描画のたびに組み立てる。
 // 基準時刻を JST 固定の nowJST にしているのは、サーバー描画（UTC）とクライアント描画で
 // 月がズレて hydration 不一致になるのを防ぐため。
-// shortLabel: スマホ下部タブ用の短い表記（6タブの幅に収めるため）
+// shortLabel: スマホ下部タブ用の短い表記（7タブの幅に収めるため。幅375pxで1タブ約53px＝11pxの文字で4文字まで）
 function buildLinks(): { href: string; label: string; shortLabel?: string; icon: typeof LayoutDashboard }[] {
   const today = nowJST()
   const lastMonth = new Date(today.getFullYear(), today.getMonth() - 1, 1)
@@ -22,6 +22,7 @@ function buildLinks(): { href: string; label: string; shortLabel?: string; icon:
     },
     { href: '/invoice-check', label: '請求書チェック', shortLabel: '請求書', icon: ReceiptText },
     { href: '/expense-check', label: '経費チェック', shortLabel: '経費', icon: Wallet },
+    { href: '/forecast', label: '見通し', icon: ChartLine },
     { href: '/master', label: 'マスタ管理', shortLabel: 'マスタ', icon: Users },
     { href: '/tax', label: '税務メモ', icon: BookText },
   ]

@@ -338,6 +338,43 @@ export const WITHHOLDING_PAYMENT_SCHEDULE = [
   { month: 1, dueDay: 20, periodLabel: '前年7〜12月分' },
 ] as const
 
+// ─── 見通し（資金繰り。app/forecast・lib/forecast）─────────────────────────────
+// クライアントからの入金日。請求の月 M の分は、どの会社も M の25日に入る（運用で確認済み）。
+export const FORECAST_CLIENT_DEPOSIT_DAY = 25
+
+// 何か月先の月末まで見通すか。開始残高の月＋この月数ぶん（12/9開始で2なら2/28まで）。
+export const FORECAST_MONTHS_AHEAD = intFromEnv('FORECAST_MONTHS_AHEAD', 2)
+
+// 済んだ印（入金確認・支払済み）が付かないまま残った入出金を、開始月の何か月前の分まで拾うか。
+// 前月の給与を翌月に払うような遅れを見落とすと必要額を少なく見せるため遡るが、古い付け忘れが
+// 際限なく出てこないよう1か月に絞る。拾うのは請求・外注・給与の記録の行だけ（lib/forecast）。
+export const FORECAST_LOOKBACK_MONTHS = 1
+
+// 「いくら入れればよいか」を区切って出す節目の日。カードの引落（4日・20日）、給与と入金（25日）、月末。
+// 'end' は月末。銀行休業日に当たる節目は前の営業日に寄せる（lib/forecast-calc）。
+export const FORECAST_MILESTONE_DAYS: readonly (number | 'end')[] = [4, 20, 25, 'end']
+
+// 住民税（特別徴収）を見通しに出し始める給与の月（'YYYY-MM'）。給与の月 M の住民税は M+1 の
+// RESIDENT_TAX_PAY_DAY 日に納める。納め方を税理士に確認中のため、始まりと納付日は設定値にしておく。
+export const RESIDENT_TAX_FORECAST_START = process.env.RESIDENT_TAX_FORECAST_START ?? '2027-06'
+export const RESIDENT_TAX_PAY_DAY = intFromEnv('RESIDENT_TAX_PAY_DAY', 10)
+
+// マネーフォワードの貸借対照表から「銀行の残高」として足し合わせる勘定科目（コードまたは名前）。
+// 読み方は MF_EXPENSE_ACCOUNTS と同じ。未設定でも普通預金だけは読めるよう既定値を置く。
+export const MF_CASH_ACCOUNTS = (() => {
+  const accounts = (process.env.MF_CASH_ACCOUNTS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  return accounts.length > 0 ? accounts : ['普通預金']
+})()
+
+// 決まった出入りの向き（cashflow_fixed_items.direction）。画面の選択肢とサーバー側の検証で同じ一覧を使う。
+export const CASHFLOW_DIRECTIONS = ['in', 'out'] as const
+
+// 銀行残高をどこから入れたか（cash_balance_snapshots.source）。
+export const CASH_BALANCE_SOURCES = ['manual', 'moneyforward'] as const
+
 // ─── マスタ画面の「アサインを追加」を開くURLのクエリ名 ─────────────────────────
 // 請求書チェックの「担当を追加」ボタン（送る側）とマスタ画面（受ける側）で同じ名前を使うために1か所に置く。
 export const MASTER_ADD_ASSIGNMENT_PARAMS = { flag: 'add_assignment', contractor: 'contractor', client: 'client' } as const

@@ -1,6 +1,6 @@
 import { pgTable, pgEnum, uuid, text, integer, boolean, timestamp, date, jsonb, unique } from 'drizzle-orm/pg-core'
 import { relations, sql } from 'drizzle-orm'
-import type { EXPENSE_CATEGORIES, INVOICE_CHECK_TRIGGERS, INVOICE_EXTRA_DECISIONS, INVOICE_REPLY_KINDS, INVOICE_REPLY_STATES, PAYROLL_KINDS } from './config'
+import type { CASH_BALANCE_SOURCES, CASHFLOW_DIRECTIONS, EXPENSE_CATEGORIES, INVOICE_CHECK_TRIGGERS, INVOICE_EXTRA_DECISIONS, INVOICE_REPLY_KINDS, INVOICE_REPLY_STATES, PAYROLL_KINDS } from './config'
 
 // ─── Enums ────────────────────────────────────────────────────────────────────
 
@@ -634,6 +634,65 @@ export const payrollRecurringReimbursements = pgTable('payroll_recurring_reimbur
   created_at: timestamp('created_at', { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
 })
 
+// ─── 見通し（資金繰り。lib/forecast）─────────────────────────────────────────
+
+// 銀行残高の記録。見通しは as_of が最も新しい行（同じ日なら後から入れた行）から始める。
+// 上書きせず1回ごとに行を足すのは、後で「いつ・どこから読んだ残高で見通したか」を辿れるようにするため。
+// as_of は「この日の取引まで反映した残高」。マネーフォワードから読んだ残高は記帳済みの取引までしか入らない。
+export const cashBalanceSnapshots = pgTable('cash_balance_snapshots', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  as_of: date('as_of', { mode: 'string' }).notNull(),
+  amount: integer('amount').notNull(),
+  source: text('source').$type<(typeof CASH_BALANCE_SOURCES)[number]>().notNull().default('manual'),
+  memo: text('memo'),
+  created_at: timestamp('created_at', { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+})
+
+// 決まった出入り（家賃・社会保険料・カードの引落・顧問料など、請求・外注・給与の記録に乗らない出入り）。
+// amount は向きに関係なく正の数で持ち、向きは direction で決める（符号と向きの二重管理を避けるため）。
+// variable の行は月ごとに額が変わるもの（カードの引落など）。amount は見込み額で、確定した月の額は
+// cashflow_month_amounts に入れる。day は 1〜31 で、月の日数を超えたら月末として扱う（31＝月末）。
+export const cashflowFixedItems = pgTable('cashflow_fixed_items', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  name: text('name').notNull(),
+  direction: text('direction').$type<(typeof CASHFLOW_DIRECTIONS)[number]>().notNull(),
+  amount: integer('amount').notNull().default(0),
+  day: integer('day').notNull(),
+  // 'YYYY-MM-01'。end_month が null なら終わりなし。one_time の行は start_month の月だけ。
+  start_month: date('start_month', { mode: 'string' }).notNull(),
+  end_month: date('end_month', { mode: 'string' }),
+  one_time: boolean('one_time').notNull().default(false),
+  variable: boolean('variable').notNull().default(false),
+  active: boolean('active').notNull().default(true),
+  sort_order: integer('sort_order').notNull().default(0),
+  memo: text('memo'),
+  created_at: timestamp('created_at', { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+})
+
+// 毎月変わる出入りの、その月の確定額。行が無い月は見込み額（cashflow_fixed_items.amount）で見通す。
+// 出入りの行を消したら確定額だけ残っても意味が無いので、親の削除に合わせて消す（cascade）。
+export const cashflowMonthAmounts = pgTable('cashflow_month_amounts', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  item_id: uuid('item_id').notNull().references(() => cashflowFixedItems.id, { onDelete: 'cascade' }),
+  year: integer('year').notNull(),
+  month: integer('month').notNull(),
+  amount: integer('amount').notNull(),
+  updated_at: timestamp('updated_at', { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+}, (t) => [unique().on(t.item_id, t.year, t.month)])
+
+// 見通しの控え（月に1回、その月に最初に画面を開いたときの見通し）。後で実際の残高と比べ、
+// 見込みがどれだけ外れたかを確かめるために残す。payload はその時点の行とサマリーをそのまま入れる
+// （形は lib/ui-types の ForecastResult。schema は ui-types を import できないので緩い型で持つ）。
+export const forecastSnapshots = pgTable('forecast_snapshots', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  year: integer('year').notNull(),
+  month: integer('month').notNull(),
+  taken_at: timestamp('taken_at', { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+  balance_as_of: date('balance_as_of', { mode: 'string' }).notNull(),
+  balance_amount: integer('balance_amount').notNull(),
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+}, (t) => [unique().on(t.year, t.month)])
+
 // ─── Relations ────────────────────────────────────────────────────────────────
 
 export const contractorsRelations = relations(contractors, ({ many }) => ({
@@ -775,3 +834,7 @@ export type PayrollRecipient = typeof payrollRecipients.$inferSelect
 export type MonthlyPayrollRecord = typeof monthlyPayrollRecords.$inferSelect
 export type PayrollReimbursementItem = typeof payrollReimbursementItems.$inferSelect
 export type PayrollRecurringReimbursement = typeof payrollRecurringReimbursements.$inferSelect
+export type CashBalanceSnapshot = typeof cashBalanceSnapshots.$inferSelect
+export type CashflowFixedItem = typeof cashflowFixedItems.$inferSelect
+export type CashflowMonthAmount = typeof cashflowMonthAmounts.$inferSelect
+export type ForecastSnapshot = typeof forecastSnapshots.$inferSelect
