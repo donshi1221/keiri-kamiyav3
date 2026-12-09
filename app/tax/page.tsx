@@ -18,6 +18,7 @@ import { formatInTimeZone } from 'date-fns-tz'
 import { TZ } from '@/lib/dates'
 import ErrorToast from '@/app/components/error-toast'
 import { FormDialog } from '@/app/components/form-dialog'
+import MarkdownMessage from '@/app/components/markdown-message'
 
 // APIエラー応答から表示用メッセージを取り出す。JSONでない/errorが無い場合は fallback を返す。
 async function readError(res: Response, fallback: string): Promise<string> {
@@ -255,7 +256,7 @@ export default function TaxPage() {
               <select
                 value={activeSessionId ?? ''}
                 onChange={(e) => setActiveSessionId(e.target.value)}
-                className="flex-1 border rounded px-3 py-1.5 text-sm"
+                className="flex-1 min-w-0 border rounded px-3 py-1.5 text-sm"
               >
                 {sessions.map((s) => (
                   <option key={s.id} value={s.id}>
@@ -434,15 +435,22 @@ function ChatPanel({ sessionId, messages, streaming, setMessages, setStreaming, 
         )}
         {messages.map((m) => (
           <div key={m.id} className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-            <div className={`max-w-[80%] rounded-lg px-3 py-2 text-sm whitespace-pre-wrap ${m.role === 'user' ? 'bg-primary text-primary-foreground' : 'bg-secondary text-foreground'}`}>
-              {m.content}
-            </div>
+            {m.role === 'user' ? (
+              <div className="max-w-[80%] rounded-lg px-3 py-2 text-sm whitespace-pre-wrap bg-primary text-primary-foreground">
+                {m.content}
+              </div>
+            ) : (
+              // AI の答えは表が入るので、ユーザーの吹き出しより横幅を広く取る
+              <div className="min-w-0 max-w-[95%] md:max-w-[85%] rounded-lg px-3 py-2 text-sm bg-secondary text-foreground">
+                <MarkdownMessage text={m.content} />
+              </div>
+            )}
           </div>
         ))}
         {streaming && (
           <div className="flex justify-start">
-            <div className="max-w-[80%] rounded-lg px-3 py-2 text-sm bg-secondary text-foreground whitespace-pre-wrap">
-              {streamingText || <span className="animate-pulse">…</span>}
+            <div className="min-w-0 max-w-[95%] md:max-w-[85%] rounded-lg px-3 py-2 text-sm bg-secondary text-foreground">
+              {streamingText ? <MarkdownMessage text={streamingText} /> : <span className="animate-pulse">…</span>}
             </div>
           </div>
         )}
