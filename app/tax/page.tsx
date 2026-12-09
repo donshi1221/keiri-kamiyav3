@@ -13,6 +13,9 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
 import type { TaxAdviceEntry, TaxChatSession, TaxChatMessage } from '@/lib/schema'
+import type { TaxChatworkStatus, TaxChatworkSyncResult } from '@/lib/ui-types'
+import { formatInTimeZone } from 'date-fns-tz'
+import { TZ } from '@/lib/dates'
 import ErrorToast from '@/app/components/error-toast'
 import { FormDialog } from '@/app/components/form-dialog'
 
@@ -39,6 +42,19 @@ export default function TaxPage() {
   const [streaming, setStreaming] = useState(false)
   const [mobilePanel, setMobilePanel] = useState<'advice' | 'chat'>('chat')
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [chatworkStatus, setChatworkStatus] = useState<TaxChatworkStatus | null>(null)
+  const [chatworkSyncing, setChatworkSyncing] = useState(false)
+  const [chatworkSyncNote, setChatworkSyncNote] = useState<string | null>(null)
+
+  const loadChatworkStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/tax/chatwork')
+      if (!res.ok) { setErrorMsg(await readError(res, 'Chatwork連携の状態を読み込めませんでした。')); return }
+      setChatworkStatus(await res.json())
+    } catch {
+      setErrorMsg('Chatwork連携の状態を読み込めませんでした。接続を確認してください。')
+    }
+  }, [])
 
   const loadEntries = useCallback(async () => {
     try {
@@ -67,6 +83,10 @@ export default function TaxPage() {
   }, [loadEntries, loadSessions])
 
   useEffect(() => {
+    loadChatworkStatus()
+  }, [loadChatworkStatus])
+
+  useEffect(() => {
     if (!activeSessionId) { setMessages([]); return }
     let cancelled = false
     fetch(`/api/tax/chat/sessions/${activeSessionId}/messages`)
@@ -83,6 +103,25 @@ export default function TaxPage() {
       loadEntries()
     } catch {
       setErrorMsg('通信に失敗しました。接続を確認して再度お試しください。')
+    }
+  }
+
+  async function syncChatwork() {
+    setChatworkSyncing(true)
+    setChatworkSyncNote(null)
+    try {
+      const res = await fetch('/api/tax/chatwork/sync', { method: 'POST' })
+      if (!res.ok) { setErrorMsg(await readError(res, 'Chatworkの取り込みに失敗しました。')); return }
+      const result: TaxChatworkSyncResult = await res.json()
+      const inserted = result.rooms.reduce((sum, r) => sum + r.inserted, 0)
+      setChatworkSyncNote(inserted > 0 ? `新しく${inserted}件取り込みました` : '新しいメッセージはありません')
+      const errors = result.rooms.flatMap((r) => (r.error ? [r.error] : []))
+      if (errors.length > 0) setErrorMsg(errors.join(' / '))
+      loadChatworkStatus()
+    } catch {
+      setErrorMsg('通信に失敗しました。接続を確認して再度お試しください。')
+    } finally {
+      setChatworkSyncing(false)
     }
   }
 
@@ -160,6 +199,32 @@ export default function TaxPage() {
               />
             </label>
           </div>
+
+          {chatworkStatus && (
+            <div className="rounded-lg border bg-card p-3 text-sm">
+              {chatworkStatus.configured ? (
+                <div className="space-y-2">
+                  <div>
+                    <div className="font-medium">Chatwork：{chatworkStatus.count}件取り込み済み</div>
+                    <div className="text-xs text-muted-foreground">
+                      {chatworkStatus.lastSyncedAt
+                        ? `最終取り込み: ${formatInTimeZone(new Date(chatworkStatus.lastSyncedAt), TZ, 'M/d H:mm')}`
+                        : 'まだ取り込んでいません'}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Button size="sm" variant="outline" className="h-11 md:h-7 shrink-0" onClick={syncChatwork} disabled={chatworkSyncing}>
+                      {chatworkSyncing ? '取り込み中…' : '今すぐ取り込む'}
+                    </Button>
+                    {chatworkSyncNote && <span className="text-xs text-muted-foreground min-w-0 break-all">{chatworkSyncNote}</span>}
+                  </div>
+                  <p className="text-xs text-muted-foreground">毎週月曜の朝に自動で取り込みます</p>
+                </div>
+              ) : (
+                <p className="text-xs text-muted-foreground break-all">Chatwork連携：未設定（CHATWORK_TAX_ROOM_IDS）</p>
+              )}
+            </div>
+          )}
 
           <div className="flex-1 overflow-y-auto space-y-2">
             {entries.length === 0 ? (

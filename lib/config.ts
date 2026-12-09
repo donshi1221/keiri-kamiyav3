@@ -404,3 +404,9 @@ export const DELIVERY_HEADER_ROWS = intFromEnv('DELIVERY_HEADER_ROWS', 1)
 // なってしまう。受付時にJPEGへ変換しておけば、表示・Googleドライブ保存・AI読み取りの全てで
 // 同じJPEGを使い回せる。品質は「見た目の劣化が分からない程度に軽くする」落とし所として0.85を既定にする。
 export const HEIC_CONVERT_QUALITY = floatFromEnv('HEIC_CONVERT_QUALITY', 0.85)
+
+// ─── 税務メモへの Chatwork 取り込み（lib/tax-chatwork）─────────────────────────────
+// 税務AIチャットに渡す Chatwork のやりとりの合計文字数の上限。会話は原文のまま渡すため、
+// 何年分も積もると AI の入力上限やクォータを圧迫する。超えたら古い発言から落とす
+// （新しい発言のほうが方針として優先されるため、残すべきは新しい側）。
+export const TAX_CHATWORK_CONTEXT_MAX_CHARS = intFromEnv('TAX_CHATWORK_CONTEXT_MAX_CHARS', 150_000)

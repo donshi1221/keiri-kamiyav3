@@ -614,6 +614,43 @@ export type ChatworkSendOutcome =
   | { error: string }
   | { disabled: true }
 
+// ─── 税務メモへの Chatwork 取り込み（lib/chatwork・lib/tax-chatwork）─────────────────────────────
+// Chatwork API から読んだメッセージ1件。sentAt は ISO 文字列。
+export interface ChatworkMessage {
+  messageId: string
+  accountId: string
+  accountName: string
+  body: string
+  sentAt: string
+}
+
+export type ChatworkMessagesOutcome = { messages: ChatworkMessage[] } | { error: string }
+export type ChatworkRoomOutcome = { name: string | null } | { error: string }
+
+// 取り込み1ルーム分の結果。fetched は Chatwork から受け取った件数、inserted は新しく保存できた件数
+// （残りは取り込み済みだったもの）。error があってもほかのルームの取り込みは続ける。
+export interface TaxChatworkRoomSyncResult {
+  roomId: string
+  roomName: string | null
+  fetched: number
+  inserted: number
+  error?: string
+}
+
+// POST /api/tax/chatwork/sync・cron の応答。configured=false は CHATWORK_TAX_ROOM_IDS 未設定
+// ＝この機能を使わない運用で、失敗ではない。
+export interface TaxChatworkSyncResult {
+  configured: boolean
+  rooms: TaxChatworkRoomSyncResult[]
+}
+
+// GET /api/tax/chatwork の応答。lastSyncedAt は全ルームがエラーなく取り込めた最後の日時（ISO）。
+export interface TaxChatworkStatus {
+  configured: boolean
+  count: number
+  lastSyncedAt: string | null
+}
+
 // リマインドの送信先候補1人分。hasRoomId が false の人は送りようがないため、
 // 画面では選択不可にしたうえで「ルームID未登録」と出し、マスタ登録へ誘導する。
 export interface InvoiceReminderTarget {

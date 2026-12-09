@@ -1,4 +1,4 @@
-import { pgTable, pgEnum, uuid, text, integer, boolean, timestamp, date, jsonb, unique } from 'drizzle-orm/pg-core'
+import { pgTable, pgEnum, uuid, text, integer, boolean, timestamp, date, jsonb, unique, index } from 'drizzle-orm/pg-core'
 import { relations, sql } from 'drizzle-orm'
 import type { CASH_BALANCE_SOURCES, CASHFLOW_DIRECTIONS, EXPENSE_CATEGORIES, FORECAST_RULE_ACTIONS, FORECAST_RULE_TARGETS, INVOICE_CHECK_TRIGGERS, INVOICE_EXTRA_DECISIONS, INVOICE_REPLY_KINDS, INVOICE_REPLY_STATES, PAYROLL_KINDS } from './config'
 
@@ -206,6 +206,21 @@ export const taxChatMessages = pgTable('tax_chat_messages', {
   content: text('content').notNull(),
   created_at: timestamp('created_at', { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
 })
+
+// 税理士さんとの Chatwork ルームのメッセージ（税務メモのAIチャットの回答材料）。
+// 要約せず原文のまま持つ。Chatwork API は直近100件しか返さないため毎回取り直し、
+// message_id の unique で重複を弾いて差分だけ積む。記法の整形は表示・AIへ渡すときに行う。
+export const taxChatworkMessages = pgTable('tax_chatwork_messages', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  message_id: text('message_id').notNull().unique(),
+  room_id: text('room_id').notNull(),
+  room_name: text('room_name'),
+  account_id: text('account_id').notNull(),
+  account_name: text('account_name').notNull(),
+  body: text('body').notNull(),
+  sent_at: timestamp('sent_at', { withTimezone: true, mode: 'string' }).notNull(),
+  created_at: timestamp('created_at', { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+}, (t) => [index().on(t.sent_at)])
 
 export const moneyforwardTokens = pgTable('moneyforward_tokens', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -847,6 +862,7 @@ export type OneTimeTask = typeof oneTimeTasks.$inferSelect
 export type TaxAdviceEntry = typeof taxAdviceEntries.$inferSelect
 export type TaxChatSession = typeof taxChatSessions.$inferSelect
 export type TaxChatMessage = typeof taxChatMessages.$inferSelect
+export type TaxChatworkMessage = typeof taxChatworkMessages.$inferSelect
 export type CronRun = typeof cronRuns.$inferSelect
 export type Expense = typeof expenses.$inferSelect
 export type ClientExpense = typeof clientExpenses.$inferSelect

@@ -11,6 +11,10 @@
     {
       "path": "/api/cron/invoice-reminder",
       "schedule": "0 0 10-31 * *"
+    },
+    {
+      "path": "/api/cron/tax-chatwork-sync",
+      "schedule": "0 21 * * 0"
     }
   ]
 }

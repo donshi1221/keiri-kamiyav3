@@ -5,6 +5,7 @@ import { taxAdviceEntries, taxChatMessages, taxChatSessions } from '@/lib/schema
 import { eq, asc } from 'drizzle-orm'
 import { getGeminiClient } from '@/lib/gemini'
 import { GEMINI_MODEL_FALLBACKS, AI_REQUEST_MIN_TIMEOUT_MS } from '@/lib/config'
+import { buildTaxChatworkContext } from '@/lib/tax-chatwork'
 import {
   callAiWithRetry,
   createAiRetryBudget,
@@ -58,7 +59,7 @@ export async function POST(
     return Response.json({ error: 'content is required' }, { status: 400 })
   }
 
-  const [entries, history] = await Promise.all([
+  const [entries, history, chatworkContext] = await Promise.all([
     db.select({ title: taxAdviceEntries.title, body: taxAdviceEntries.body })
       .from(taxAdviceEntries)
       .orderBy(asc(taxAdviceEntries.created_at)),
@@ -66,6 +67,12 @@ export async function POST(
       .from(taxChatMessages)
       .where(eq(taxChatMessages.session_id, sessionId))
       .orderBy(asc(taxChatMessages.created_at)),
+    // Chatwork の取り込みは補助の材料。読めなくても（migration 適用前でテーブルが無いなど）
+    // 税務チャット自体は動かし続けたいので、失敗はログだけ残して「やりとり無し」として扱う。
+    buildTaxChatworkContext().catch((err) => {
+      console.error('[tax-chat] Chatworkのやりとりを読み込めませんでした:', err)
+      return ''
+    }),
   ])
 
   const isFirstMessage = history.length === 0
@@ -90,6 +97,17 @@ export async function POST(
     adviceContext,
     '---------------------',
     '',
+    ...(chatworkContext
+      ? [
+          '以下の Chatwork のやりとりは、税理士とのチャットの原文です（古い順）。',
+          '同じ事柄について食い違う場合は、新しい発言を古い発言より優先してください。',
+          'Chatwork の内容を根拠にするときは、その発言の日付と発言者を添えてください。',
+          '',
+          chatworkContext,
+          '---------------------',
+          '',
+        ]
+      : []),
     'アドバイスに記載のない事項は「記載なし」と断った上で一般論を回答してください。',
     '日本語で回答してください。',
   ].join('\n')
