@@ -1195,6 +1195,26 @@ function ContractorTab({ contractors, assignments, clients, onRefresh, onError }
   const [deactivateTarget, setDeactivateTarget] = useState<{ id: string; label: string } | null>(null)
   const [deleteAssignTarget, setDeleteAssignTarget] = useState<{ id: string; label: string } | null>(null)
   const [reactivateTarget, setReactivateTarget] = useState<{ id: string; label: string } | null>(null)
+  const [stopAssignTarget, setStopAssignTarget] = useState<{ id: string; label: string } | null>(null)
+  // 編集者のアサインをまとめて停止・再開する確認。labels は確認画面に並べる「変わるアサイン」。
+  const [bulkActiveTarget, setBulkActiveTarget] = useState<{ contractorId: string; name: string; active: boolean; labels: string[] } | null>(null)
+
+  async function setContractorAssignmentsActive(contractorId: string, active: boolean) {
+    try {
+      const res = await fetch(`/api/master/contractors/${contractorId}/active`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ active }),
+      })
+      if (!res.ok) {
+        onError(await readErrorMessage(res, active ? 'アサインのまとめて再開に失敗しました。' : 'アサインのまとめて停止に失敗しました。'))
+        return
+      }
+      onRefresh()
+    } catch {
+      onError('通信に失敗しました。接続を確認して再度お試しください。')
+    }
+  }
 
   async function confirmDeleteContractor() {
     if (!deleteTarget) return
@@ -1281,6 +1301,9 @@ function ContractorTab({ contractors, assignments, clients, onRefresh, onError }
           const myAssignments = assignments.filter((a) => a.contractor_id === c.id)
           const today = currentYearMonth()
           const isEditor = c.contractor_type === 'video_editor'
+          const assignLabel = (a: AssignmentWithRelations) => `${a.clients?.name ?? ''} — ${a.role_name}`
+          const activeAssignments = myAssignments.filter((a) => a.active)
+          const allStopped = myAssignments.length > 0 && activeAssignments.length === 0
           // 編集者のアサインは支払期間を持たないため、見出しの「いつまで」は代行者だけに出す。
           const periodSummary = isEditor ? null : summarizeContractPeriods(
             myAssignments.filter((a) => a.active).map((a) => contractPeriod(a.payment_start_month, a.payment_count, today)),
@@ -1297,7 +1320,26 @@ function ContractorTab({ contractors, assignments, clients, onRefresh, onError }
                   <span className="text-xs text-muted-foreground">単価 ¥{c.unit_price.toLocaleString()}/本</span>
                 )}
                 {c.email && <span className="text-xs text-muted-foreground">{c.email}</span>}
+                {isEditor && allStopped && (
+                  <span className="rounded px-2 py-0.5 text-xs bg-secondary text-muted-foreground">停止中</span>
+                )}
                 <button onClick={() => setEditContractor(c)} className={`text-xs text-info hover:underline ${TAP_TEXT_LINK}`}>編集</button>
+                {isEditor && activeAssignments.length > 0 && (
+                  <button
+                    onClick={() => setBulkActiveTarget({ contractorId: c.id, name: c.name, active: false, labels: activeAssignments.map(assignLabel) })}
+                    className={`text-xs text-info hover:underline ${TAP_TEXT_LINK}`}
+                  >
+                    まとめて停止
+                  </button>
+                )}
+                {isEditor && allStopped && (
+                  <button
+                    onClick={() => setBulkActiveTarget({ contractorId: c.id, name: c.name, active: true, labels: myAssignments.map(assignLabel) })}
+                    className={`text-xs text-info hover:underline ${TAP_TEXT_LINK}`}
+                  >
+                    まとめて再開
+                  </button>
+                )}
                 <button onClick={() => setDeleteTarget(c)} className={`text-xs text-danger hover:underline ${TAP_TEXT_LINK}`}>削除</button>
                 {periodSummary && (
                   <span className="basis-full text-sm text-muted-foreground">
@@ -1351,9 +1393,12 @@ function ContractorTab({ contractors, assignments, clients, onRefresh, onError }
                           </span>
                           <button onClick={() => setEditAssign(a)} className={`text-xs text-info hover:underline ${TAP_TEXT_LINK}`}>編集</button>
                           {a.active ? (
-                            <button onClick={() => setDeleteAssignTarget({ id: a.id, label: `${a.clients?.name ?? ''} — ${a.role_name}` })} className={`text-xs text-danger hover:underline ${TAP_TEXT_LINK}`}>削除</button>
+                            <>
+                              <button onClick={() => setStopAssignTarget({ id: a.id, label: assignLabel(a) })} className={`text-xs text-info hover:underline ${TAP_TEXT_LINK}`}>停止</button>
+                              <button onClick={() => setDeleteAssignTarget({ id: a.id, label: assignLabel(a) })} className={`text-xs text-danger hover:underline ${TAP_TEXT_LINK}`}>削除</button>
+                            </>
                           ) : (
-                            <button onClick={() => setReactivateTarget({ id: a.id, label: `${a.clients?.name ?? ''} — ${a.role_name}` })} className={`text-xs text-info hover:underline ${TAP_TEXT_LINK}`}>再有効化</button>
+                            <button onClick={() => setReactivateTarget({ id: a.id, label: assignLabel(a) })} className={`text-xs text-info hover:underline ${TAP_TEXT_LINK}`}>再有効化</button>
                           )}
                         </div>
                       )
@@ -1365,6 +1410,61 @@ function ContractorTab({ contractors, assignments, clients, onRefresh, onError }
           )
         })
       )}
+
+      <AlertDialog open={!!stopAssignTarget} onOpenChange={(open) => { if (!open) setStopAssignTarget(null) }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>アサインを停止しますか？</AlertDialogTitle>
+            <AlertDialogDescription>
+              「{stopAssignTarget?.label}」を停止します。今月以降の手つかずの月次行（受領・支払い・本数・経費などの記録が無い行）は片付けます。記録がある行と先月までの行は残ります。再有効化すると今月の行は作り直されます。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>キャンセル</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (stopAssignTarget) deactivateAssignment(stopAssignTarget.id)
+                setStopAssignTarget(null)
+              }}
+            >
+              停止する
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={!!bulkActiveTarget} onOpenChange={(open) => { if (!open) setBulkActiveTarget(null) }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {bulkActiveTarget?.active ? `「${bulkActiveTarget.name}」のアサインをまとめて再開しますか？` : `「${bulkActiveTarget?.name ?? ''}」のアサインをまとめて停止しますか？`}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {bulkActiveTarget?.active
+                ? '停止中のアサインをすべて再有効化します。今月の月次行が無ければ作られ、請求書チェック・リマインドの対象に戻ります。終わった担当も戻るので、不要なものは再開後に個別に停止してください。'
+                : 'その編集者の有効なアサインをすべて停止します。今月以降の手つかずの月次行（受領・支払い・本数・経費などの記録が無い行）は片付けます。記録がある行と先月までの行は残ります。再有効化すると今月の行は作り直されます。'}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          {bulkActiveTarget && bulkActiveTarget.labels.length > 0 && (
+            <ul className="max-h-48 overflow-y-auto list-disc pl-5 text-sm text-muted-foreground space-y-0.5">
+              {bulkActiveTarget.labels.map((label, i) => (
+                <li key={i}>{label}</li>
+              ))}
+            </ul>
+          )}
+          <AlertDialogFooter>
+            <AlertDialogCancel>キャンセル</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (bulkActiveTarget) setContractorAssignmentsActive(bulkActiveTarget.contractorId, bulkActiveTarget.active)
+                setBulkActiveTarget(null)
+              }}
+            >
+              {bulkActiveTarget?.active ? 'まとめて再開する' : 'まとめて停止する'}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <ContractorFormDialog
         open={addOpen}

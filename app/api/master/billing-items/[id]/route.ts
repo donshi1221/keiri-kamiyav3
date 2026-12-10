@@ -11,7 +11,7 @@ import { clientLumpRowCondition, isBillingItemActiveForMonth } from '@/lib/month
 // 更新後の契約期間の外になった請求行（monthly_client_records）を削除する。
 // 消していいのは「生成されたまま、まだ誰も何も触っていない今月以降の行」だけ。
 // 過去月は履歴なので残し、人が操作した行は期間外でも残す（消すと記録が消えて復元できない）。
-// 考え方は委託者側の cleanupOutOfPeriodRecords（app/api/master/assignments/[id]）に揃えている。
+// 考え方は委託者側の cleanupStoppedOrOutOfPeriodRecords（lib/monthly-records）に揃えている。
 async function cleanupOutOfPeriodClientRecords(itemId: string, today: Date) {
   const [item] = await db
     .select({

@@ -172,7 +172,7 @@ export function clientLaterRowBlockCause(
 }
 
 // 委託者支払いの後ろの月の行を取り込めない理由。取り込めるなら null。
-// 「未操作」の考え方はアサイン編集時の期間外行の掃除（cleanupOutOfPeriodRecords）に揃えるが、
+// 「未操作」の考え方はアサイン編集時の期間外行の掃除（cleanupStoppedOrOutOfPeriodRecords）に揃えるが、
 // 金額の控えを手で直しただけの行は取り込んでよい（まとめの合計額で置き換わるため）。
 // hasExpense は同じアサイン・年月の立替経費の有無。経費は月次行ではなくアサイン＋年月に紐づくため、
 // 行だけ消すと経費が宙に浮く。

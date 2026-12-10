@@ -1,6 +1,6 @@
 import { db } from './db'
 import { assignments, clientBillingItems, expenses, monthlyRecords, monthlyClientRecords, monthlyGlobalTasks, payrollRecipients, monthlyPayrollRecords, payrollRecurringReimbursements, payrollReimbursementItems } from './schema'
-import { and, eq, gt, inArray, isNotNull, isNull, notExists, or } from 'drizzle-orm'
+import { and, eq, gt, inArray, isNotNull, isNull, notExists, or, sql } from 'drizzle-orm'
 import { isCoveredByLump } from './lump-sum'
 import { isRecurringReimbursementDue } from './payroll'
 
@@ -14,7 +14,7 @@ export const clientLumpRowCondition = or(
 )
 
 // 委託者支払いの月次行が「生成されたまま、まだ誰も何も触っていない」ことを表す SQL 条件。
-// 支払期間の外になった行の掃除（app/api/master/assignments/[id]）と、請求書チェックの「終了」
+// 停止・支払期間の外になった行の掃除（cleanupStoppedOrOutOfPeriodRecords）と、請求書チェックの「終了」
 // （app/api/checklist/records/[id]/end）で消してよい行を同じ基準で選ぶため、ここ1か所に置く
 // （片方だけ直すと、記録の付いた行を消してしまう側が出る）。
 // masterAmount はそのアサインの今の契約額（生成時に控え（payout_amount_snapshot）へ入る額）。
@@ -51,7 +51,7 @@ export function untouchedPayoutRecordCondition(masterAmount: number) {
 }
 
 // 支払期間（開始月・回数）から、その (year, month) が支払い対象かを判定する。
-// 生成側と、期間外になった月次レコードの掃除側（app/api/master/assignments/[id]）で
+// 生成側と、期間外になった月次レコードの掃除側（cleanupStoppedOrOutOfPeriodRecords）で
 // 同じ判定を使うため export している。片方だけ直すと生成と掃除が食い違うため実装は必ずここ1か所に置く。
 export function isPaymentActiveForMonth(
   assignment: { payment_start_month: string | null; payment_count: number | null },
@@ -63,6 +63,50 @@ export function isPaymentActiveForMonth(
   const index = (year - startYear) * 12 + (month - startMonth)
   if (index < 0) return false
   return assignment.payment_count == null || index < assignment.payment_count
+}
+
+// アサインを停止したとき・支払期間を短くしたときに、もう払う予定ではなくなった月次レコードを削除する。
+// 消していいのは「生成されたまま、まだ誰も何も触っていない今月以降の行」だけ。
+// 過去月は履歴なので残し、人やシステムが値を入れた行は対象外でも残す（消すと記録が消えて復元できない）。
+// マスタのアサイン編集（app/api/master/assignments/[id]）と編集者ごとのまとめて停止
+// （app/api/master/contractors/[id]/active）で同じ基準を使うため、ここ1か所に置く。
+export async function cleanupStoppedOrOutOfPeriodRecords(assignmentId: string, today: Date) {
+  const [assignment] = await db
+    .select({
+      payment_start_month: assignments.payment_start_month,
+      payment_count: assignments.payment_count,
+      active: assignments.active,
+      contractor_payout_amount: assignments.contractor_payout_amount,
+    })
+    .from(assignments)
+    .where(eq(assignments.id, assignmentId))
+
+  if (!assignment) return
+
+  // 年月の比較は「年×12＋月」の通し番号にして、年またぎの場合分けを避ける。
+  const currentIndex = today.getFullYear() * 12 + (today.getMonth() + 1)
+
+  const candidates = await db
+    .select({ id: monthlyRecords.id, year: monthlyRecords.year, month: monthlyRecords.month })
+    .from(monthlyRecords)
+    .where(
+      and(
+        eq(monthlyRecords.assignment_id, assignmentId),
+        sql`${monthlyRecords.year} * 12 + ${monthlyRecords.month} >= ${currentIndex}`,
+        // 手つかずの判定は請求書チェックの「終了」と共通。
+        untouchedPayoutRecordCondition(assignment.contractor_payout_amount)
+      )
+    )
+
+  // 停止したら今月以降の手つかずの行は払う予定ではなくなるので、支払期間に関係なくすべて片付ける。
+  // 再有効化すれば月次生成が今月の行を作り直すので、消しても戻せる。
+  // 有効なままなら、支払期間の外になった行だけを片付ける。
+  const toDelete = assignment.active
+    ? candidates.filter((r) => !isPaymentActiveForMonth(assignment, r.year, r.month))
+    : candidates
+  if (toDelete.length === 0) return
+
+  await db.delete(monthlyRecords).where(inArray(monthlyRecords.id, toDelete.map((r) => r.id)))
 }
 
 // 契約開始月・契約期間から、その (year, month) に内訳が有効かを判定する。

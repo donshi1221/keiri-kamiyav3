@@ -2,47 +2,9 @@ import { serverError } from '@/lib/api-error'
 import { NextRequest } from 'next/server'
 import { db } from '@/lib/db'
 import { assignments, monthlyRecords } from '@/lib/schema'
-import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm'
+import { and, eq, isNull, or, sql } from 'drizzle-orm'
 import { nowJST } from '@/lib/dates'
-import { generateMonthlyRecords, isPaymentActiveForMonth, untouchedPayoutRecordCondition } from '@/lib/monthly-records'
-
-// 更新後の支払期間の外になった月次レコードを削除する。
-// 消していいのは「生成されたまま、まだ誰も何も触っていない今月以降の行」だけ。
-// 過去月は履歴なので残し、人やシステムが値を入れた行は期間外でも残す（消すと記録が消えて復元できない）。
-async function cleanupOutOfPeriodRecords(assignmentId: string, today: Date) {
-  const [assignment] = await db
-    .select({
-      payment_start_month: assignments.payment_start_month,
-      payment_count: assignments.payment_count,
-      active: assignments.active,
-      contractor_payout_amount: assignments.contractor_payout_amount,
-    })
-    .from(assignments)
-    .where(eq(assignments.id, assignmentId))
-
-  // 非アクティブ化は既存の挙動（過去の記録を保全する）を変えないため掃除しない。
-  if (!assignment || !assignment.active) return
-
-  // 年月の比較は「年×12＋月」の通し番号にして、年またぎの場合分けを避ける。
-  const currentIndex = today.getFullYear() * 12 + (today.getMonth() + 1)
-
-  const candidates = await db
-    .select({ id: monthlyRecords.id, year: monthlyRecords.year, month: monthlyRecords.month })
-    .from(monthlyRecords)
-    .where(
-      and(
-        eq(monthlyRecords.assignment_id, assignmentId),
-        sql`${monthlyRecords.year} * 12 + ${monthlyRecords.month} >= ${currentIndex}`,
-        // 手つかずの判定は請求書チェックの「終了」と共通（lib/monthly-records）。
-        untouchedPayoutRecordCondition(assignment.contractor_payout_amount)
-      )
-    )
-
-  const outOfPeriod = candidates.filter((r) => !isPaymentActiveForMonth(assignment, r.year, r.month))
-  if (outOfPeriod.length === 0) return
-
-  await db.delete(monthlyRecords).where(inArray(monthlyRecords.id, outOfPeriod.map((r) => r.id)))
-}
+import { cleanupStoppedOrOutOfPeriodRecords, generateMonthlyRecords } from '@/lib/monthly-records'
 
 export async function PATCH(
   req: NextRequest,
@@ -124,12 +86,12 @@ export async function PATCH(
     const today = nowJST()
     await generateMonthlyRecords(today.getFullYear(), today.getMonth() + 1)
 
-    // 支払期間を短くした後に、期間外になった月次レコードを掃除する。
-    // 生成（追加専用）だけでは、月初の自動生成で作られた行が期間外になっても残り続け、
-    // 請求書チェックの支払予定額に混入してしまうため。
+    // 停止した後・支払期間を短くした後に、もう払う予定ではない月次レコードを掃除する。
+    // 生成（追加専用）だけでは、月初の自動生成で作られた行が残り続け、
+    // ダッシュボードや請求書チェックの支払予定額に混入してしまうため。
     // 掃除が失敗してもマスタの保存自体は成功させたいので、ここだけ個別に握る（ログには必ず残す）。
     try {
-      await cleanupOutOfPeriodRecords(id, today)
+      await cleanupStoppedOrOutOfPeriodRecords(id, today)
     } catch (cleanupErr) {
       console.error('[master/assignments] cleanup out-of-period monthly records failed:', cleanupErr)
     }
